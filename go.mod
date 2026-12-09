@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/egoist/mygo v1.0.0-beta.8
-	github.com/waygu-music-plugin/sdk v0.1.5
+	github.com/waygu-music-plugin/sdk v0.1.6
 	golang.org/x/text v0.43.0
 )
 

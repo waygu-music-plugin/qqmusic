@@ -41,6 +41,8 @@ github.com/stretchr/testify v1.7.2 h1:4jaiDzPyXQvSd7D0EjG45355tLlV3VOECpq10pLC+8
 github.com/stretchr/testify v1.7.2/go.mod h1:R6va5+xMeoiuVRoj+gSkQ7d3FALtqAAGI1FQKckRals=
 github.com/waygu-music-plugin/sdk v0.1.5 h1:vn+X+Yr+O1LkvpjcG+S1porKsOhaAMch4Slqkm92w1A=
 github.com/waygu-music-plugin/sdk v0.1.5/go.mod h1:jhRVXsY9D+FD2gRiclY5rYOz0IpFt/1vwMP80+jnXjc=
+github.com/waygu-music-plugin/sdk v0.1.6 h1:hZ5QokhzGYuk7LEBa4GLU1KPgOyki9bjYQM6+tiydn0=
+github.com/waygu-music-plugin/sdk v0.1.6/go.mod h1:jhRVXsY9D+FD2gRiclY5rYOz0IpFt/1vwMP80+jnXjc=
 golang.org/x/image v0.46.0 h1:b1+oYj0Jbp6K5MDT4i4/eZpYlk3V8SJhhDKh6LBHAyQ=
 golang.org/x/image v0.46.0/go.mod h1:3B3W05VGVQyuXucLINLjXKrqISASfi4Xj+iCVkLMwew=
 golang.org/x/net v0.59.0 h1:5zfYln+w5XCxwrnMMJPufRgNoXEaGxl0wo5GqPXyues=

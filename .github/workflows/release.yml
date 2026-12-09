@@ -45,7 +45,7 @@ jobs:
           key=$(mktemp "$RUNNER_TEMP/plugin-key.XXXXXX")
           trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$PLUGIN_SIGNING_KEY" > "$key"
-          python3 .release-tool/build_release.py --source . --tag "$TAG" --key "$key" --out "$RUNNER_TEMP/plugin-assets"
+          bash scripts/with-patched-mygo.sh --modfile python3 .release-tool/build_release.py --source . --tag "$TAG" --key "$key" --out "$RUNNER_TEMP/plugin-assets"
           (cd "$RUNNER_TEMP/plugin-assets" && sha256sum -c SHA256SUMS)
       - name: Publish official plugin release
         env:

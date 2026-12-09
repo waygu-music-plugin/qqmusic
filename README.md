@@ -4,6 +4,6 @@
 
 在宿主的「插件管理」中选择此插件包，从[官方目录](https://github.com/waygu-music-plugin/registry)安装。
 
-在当前目录运行 `go build ./cmd/qqmusic-plugin` 可构建当前平台的插件程序。六个目标的 ZIP 和签名清单见本仓库的 Releases。
+在当前目录使用 Bash 运行 `bash scripts/with-patched-mygo.sh --modfile go build ./cmd/qqmusic-plugin` 可构建当前平台的插件程序，Windows 构建会包含渲染内存回收补丁。六个目标的 ZIP 和签名清单见本仓库的 Releases。
 
 使用 [插件 SDK](https://github.com/waygu-music-plugin/sdk) 的 v1 通信协议。运行 `go test ./...` 可执行本仓库的测试。
