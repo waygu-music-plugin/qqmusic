@@ -1,287 +1,276 @@
 package qqmusic
 
 import (
-	"fmt"
-
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/waygu-music-plugin/sdk/desktop"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
+	"github.com/waygu-music-plugin/sdk/pluginapi/artwork"
 	"github.com/waygu-music-plugin/sdk/pluginapi/paging"
 )
 
-func (h *Home) renderCards(c *ui.Context, p *paging.Pager[pluginapi.Playlist], view CardView) {
+func (h *Home) renderCards(p *paging.Pager[pluginapi.Playlist], view CardView) {
 	if p == nil {
-		h.centered(c, "没有找到相关内容", nil)
+		h.centered("没有找到相关内容", nil)
 		return
 	}
 	p.At(0)
-	header := func(c *ui.Context) {
+	c := ui.Current()
+	top, bottom := h.insets()
+	header := func() {
 		if view.Header != nil {
-			view.Header(c)
+			view.Header()
 			return
 		}
-		ui.Column(c).Gap(4).Margin(0, 0, 18, 0).Children(func() {
-			ui.Text(c, view.Title).FontSize(30).FontWeight(700).LetterSpacing(-0.6)
+		ui.Column().Style(style.Gap(4), style.Margin(0, 0, 18, 0)).Children(func() {
+			ui.Text(view.Title).Style(style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6))
 			if view.Sub != "" {
-				ui.Text(c, view.Sub).FontSize(12).FontWeight(600).TextColor(h.pal.muted).LetterSpacing(0.4)
+				ui.Text(view.Sub).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(h.pal.muted), style.LetterSpacing(0.4))
 			}
 			if view.Count > 0 {
-				ui.Text(c, fmt.Sprintf("共 %d 个", view.Count)).FontSize(13).TextColor(h.pal.muted)
+				ui.Textf("共 %d 个", view.Count).Style(style.FontSize(13), style.TextColor(h.pal.muted))
 			}
 		})
 	}
-	top, bottom := h.insets(c)
-	if p.FailedAt(0) {
-		ui.Column(c).Grow(1).Padding(top+pageGap, pagePad, bottom+48, pagePad).Children(func() {
-			header(c)
-			if len(view.Sort) > 0 {
-				ui.Row(c).Margin(-6, 0, 18, 0).AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Text(c, "排序").FontSize(12).TextColor(h.pal.muted)
-					labels := make([]string, len(view.Sort))
-					at := 0
-					for i, ch := range view.Sort {
-						labels[i] = ch.Label
-						if ch.Value == view.Current {
-							at = i
-						}
-					}
-					if segmented(c.Key("platform-sort"), &at, labels...) && view.OnSort != nil {
-						view.OnSort(view.Sort[at].Value)
-					}
-				})
-			}
-			ui.Column(c).Grow(1).Center().Gap(12).Children(func() {
-				ui.Text(c, "加载失败，请稍后重试").TextColor(h.pal.muted).FontSize(13)
-				if ui.Button(c, "重试").Clicked() {
-					p.Retry()
+	ui.DynamicOn(p.ViewStatus, func(status paging.ViewStatus) {
+		switch {
+		case status.Failed || status.Total == 0:
+			ui.Column().Style(style.Grow(1), style.Padding(top+pageGap, pagePad, bottom+48, pagePad)).Children(func() {
+				header()
+				h.cardSort(view)
+				if status.Failed {
+					h.centered("加载失败，请稍后重试", func() { p.Retry(); p.At(0) })
+				} else {
+					h.centered("没有找到相关内容", nil)
 				}
 			})
-		})
-		return
-	}
-	if p.Total() < 0 {
-		h.platformCardsSkeleton(c, view)
-		return
-	}
-	h.prefetchCardArtwork(p, c)
-	pages, size := p.PageCount(), p.PageSize()
-	if pages == 0 {
-		ui.Column(c).Grow(1).Padding(top+pageGap, pagePad, bottom+48, pagePad).Children(func() {
-			header(c)
-			if len(view.Sort) > 0 {
-				ui.Row(c).Margin(-6, 0, 18, 0).AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Text(c, "排序").FontSize(12).TextColor(h.pal.muted)
-					labels := make([]string, len(view.Sort))
-					at := 0
-					for i, ch := range view.Sort {
-						labels[i] = ch.Label
-						if ch.Value == view.Current {
-							at = i
-						}
-					}
-					if segmented(c.Key("platform-sort"), &at, labels...) && view.OnSort != nil {
-						view.OnSort(view.Sort[at].Value)
-					}
-				})
+		case status.Total < 0:
+			h.platformCardsSkeleton(view)
+		default:
+			const gap = 20
+			innerWidth := func() float32 {
+				return c.Size().Get().Width - sidebarWidth - 2*pagePad - 1
 			}
-			ui.Column(c).Grow(1).Center().Children(func() {
-				ui.Text(c, "没有找到相关内容").TextColor(h.pal.muted).FontSize(13)
-			})
-		})
-		return
-	}
-	h.underTop, h.underBottom = true, true
-	r := h.route
-	routeKey := fmt.Sprintf("platform-cards-%s-%d-%s", r.Page, r.ID, r.Query)
-	rows := pages + 1
-	if view.Footer != nil {
-		rows++
-	}
-	ui.List(c.Key(routeKey), &h.platformCardList, rows, func(row int) {
-		if view.Footer != nil && row == rows-1 {
-			ui.Column(c).Padding(18, 0, 32, 0).Children(func() { view.Footer(c) })
-			return
-		}
-		if row == 0 {
-			ui.Column(c).Children(func() {
-				h.startMark(c)
-				header(c)
-				if len(view.Sort) > 0 {
-					ui.Row(c).Margin(-6, 0, 18, 0).AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Text(c, "排序").FontSize(12).TextColor(h.pal.muted)
-						labels := make([]string, len(view.Sort))
-						at := 0
-						for i, ch := range view.Sort {
-							labels[i] = ch.Label
-							if ch.Value == view.Current {
-								at = i
-							}
-						}
-						if segmented(c.Key("platform-sort"), &at, labels...) && view.OnSort != nil {
-							view.OnSort(view.Sort[at].Value)
+			columns := func() int { return max(2, int((innerWidth()+gap)/(168+gap))) }
+			ui.DynamicOn(columns, func(cols int) {
+				// Give the card a definite width during measurement so its
+				// square cover and text are measured against the same track.
+				cellWidth := func() float32 { return max(0, (innerWidth()-float32(cols-1)*gap)/float32(cols)) }
+				total := status.Total
+				last := (total + cols - 1) / cols
+				rows := last + 1
+				if view.Footer != nil {
+					rows++
+				}
+				indices := make([]int, rows)
+				for i := range indices {
+					indices[i] = i
+				}
+				list := ui.List(indices, func(i int) int { return i }, func(row int, _ ui.ListRow) {
+					if row == 0 {
+						ui.Column().Children(func() {
+							header()
+							h.cardSort(view)
+						})
+						return
+					}
+					if row > last {
+						view.Footer()
+						return
+					}
+					start := (row - 1) * cols
+					end := min(start+cols, total)
+					grid := ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.GapX(gap))
+					if row < last {
+						grid.Style(style.Margin(0, 0, 28, 0))
+					}
+					grid.Children(func() {
+						for i := start; i < end; i++ {
+							updated := p.WatchPage(i)
+							ui.Box().Key(i).Style(style.Width(cellWidth)).Children(func() {
+								ui.DynamicOn(updated, func(uint64) {
+									pl := p.Peek(i)
+									if pl == nil {
+										h.platformCardSkeleton(pageShimmer(), i, view.Meta)
+										return
+									}
+									h.mountLibraryCard(*pl, view)
+								})
+							})
 						}
 					})
-				}
+				}).Style(style.Grow(1), style.Padding(top+pageGap, pagePad, bottom+48, pagePad)).
+					ScrollbarInsets(style.Pad(top, 0, bottom, 0))
+				list.TrackScroll(h.cardScroll)
+				h.followScrollEdges(h.cardScroll)
 			})
-			return
 		}
-		page := row - 1
-		start := page * size
-		p.At(start)
-		cols, card := h.cardWidth(c)
-		ui.Grid(c).Columns(cols).GapX(20).GapY(28).Children(func() {
-			for i := start; i < min(start+size, p.Len()); i++ {
-				pl := p.Peek(i)
-				if pl == nil {
-					ui.Box(c.Key(fmt.Sprintf("platform-card-pending-%d", i))).Width(card).Children(func() {
-						h.platformCardSkeleton(c, pageShimmer(c), i, view.Meta)
-					})
-					continue
-				}
-				ui.Box(c.Key(fmt.Sprintf("platform-card-wrap-%d", pl.ID))).Width(card).Children(func() {
-					play := func() {
-						if view.OnPlay != nil {
-							view.OnPlay(pl.ID)
-						}
-					}
-					key := c.Key(fmt.Sprintf("platform-card-%d", pl.ID))
-					var open bool
-					switch {
-					case view.Round:
-						open = h.roundCard(key, pl, card)
-					case view.NoPlay:
-						open = h.plainCard(key, pl, card)
-					default:
-						open = h.coverCard(key, pl.Name, pl.Cover(), pl.PlayCount, pl.UpdateFreq, play)
-					}
-					if open && view.OnOpen != nil {
-						view.OnOpen(pl.ID)
-					}
-				})
-			}
-		})
-		if row == pages {
-			defer h.endMark(c)
+	})
+}
+
+func (h *Home) mountLibraryCard(pl pluginapi.Playlist, view CardView) {
+	open := func() {
+		if view.OnOpen != nil {
+			view.OnOpen(pl.ID)
 		}
-	}).Grow(1).Padding(top+pageGap, pagePad, bottom+48, pagePad).ScrollbarInsets(top, 0, bottom, 0)
+	}
+	var play func()
+	if view.OnPlay != nil {
+		play = func() { view.OnPlay(pl.ID) }
+	}
+	switch {
+	case view.Round:
+		h.roundCard(&pl).OnClick(open)
+	case view.NoPlay:
+		h.albumCard(pl.Name, pl.UpdateFreq, func() { h.coverFill(pl.Cover(), 400, 10) }, nil).OnClick(open)
+	default:
+		h.coverCard(pl.Name, pl.Cover(), pl.PlayCount, pl.UpdateFreq, play).OnClick(open)
+	}
+}
+
+func (h *Home) liftCard(box ui.Element, hovered func() bool) {
+	shade := h.pal.cardShade
+	y := ui.AnimateTo(func() float32 {
+		if hovered() {
+			return -3
+		}
+		return 0
+	}, ui.Snappy)
+	box.Style(style.Y(y.Get), style.Shadow(func() style.BoxShadow {
+		if hovered() {
+			return style.BoxShadow{Y: 12, Blur: 28, Spread: -6, Color: shade}
+		}
+		return style.BoxShadow{Y: 2, Blur: 8, Spread: -2, Color: shade}
+	}))
 }
 
 // roundCard is an artist's photo, round over their name, opening their page.
-func (h *Home) roundCard(c *ui.Context, pl *pluginapi.Playlist, size float32) bool {
+func (h *Home) roundCard(pl *pluginapi.Playlist) ui.Element {
 	p := h.pal
-	b := ui.ButtonBase(c).Column().Gap(10).AlignItems(ui.Stretch).FocusRing(false).Label(pl.Name)
-	hovered := b.Hovered()
+	hovered := ui.NewSignal(false)
+	b := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch)).
+		FocusRing(false).Label(pl.Name).OnHover(func(on bool) { hovered.Set(on) })
 	b.Children(func() {
-		art := ui.Box(c).AspectRatio(1).Radius(size / 2)
-		if hovered {
-			art.AnimatePose(ui.Pose{Y: -3}, ui.Snappy)
-			art.Shadow(0, 12, 28, -6, p.cardShade)
-		} else {
-			art.Shadow(0, 2, 8, -2, p.cardShade)
-		}
-		art.Children(func() { h.coverAtSize(c, pl.Cover(), size, size/2) })
-		ui.Text(c, pl.Name).FontSize(13).FontWeight(500).SingleLine().AlignSelf(ui.Center).TextAlign(ui.Center)
+		art := ui.Box().Style(style.AspectRatio(1), style.Radius(999))
+		h.liftCard(art, hovered.Get)
+		art.Children(func() {
+			bitmap := pluginapi.ArtworkView(h.host, pl.Cover(), 400, art)
+			fade := artwork.CoverFade(bitmap)
+			art.Style(style.Align(style.Center), style.Justify(style.Center), style.Background(func() style.Color {
+				if fade.Get() < 1 {
+					return p.hover
+				}
+				return style.Transparent
+			}))
+			ui.Icon(iconNote).Style(style.Width(style.Percent(30)), style.Height(style.Percent(30)),
+				style.TextColor(p.faint), style.Opacity(func() float32 { return 1 - fade.Get() }))
+			artwork.CoverImage(bitmap, 999, fade)
+		})
+		ui.Text(pl.Name).Style(style.FontSize(13), style.FontWeight(500), style.SingleLine(true), style.AlignSelf(style.Center), style.TextAlign(style.Center))
 	})
-	return b.Clicked()
+	return b
 }
 
-// plainCard is a cover over its name and line, with no play: an album grid.
-func (h *Home) plainCard(c *ui.Context, pl *pluginapi.Playlist, size float32) bool {
-	p := h.pal
-	b := ui.ButtonBase(c).Column().Gap(10).AlignItems(ui.Stretch).FocusRing(false).Label(pl.Name)
-	hovered := b.Hovered()
-	b.Children(func() {
-		art := ui.Box(c).AspectRatio(1).Radius(10)
-		if hovered {
-			art.AnimatePose(ui.Pose{Y: -3}, ui.Snappy)
-			art.Shadow(0, 12, 28, -6, p.cardShade)
-		} else {
-			art.Shadow(0, 2, 8, -2, p.cardShade)
-		}
-		art.Children(func() { h.coverAtSize(c, pl.Cover(), size, 10) })
-		ui.Text(c, pl.Name).FontSize(13).FontWeight(500).MaxLines(2).LineHeight(1.35)
-		if pl.UpdateFreq != "" {
-			ui.Text(c, pl.UpdateFreq).FontSize(12).TextColor(p.muted).SingleLine().Margin(-6, 0, 0, 0)
-		}
-	})
-	return b.Clicked()
-}
-
-func (h *Home) prefetchCardArtwork(p *paging.Pager[pluginapi.Playlist], c *ui.Context) {
-	if p == nil {
+func (h *Home) cardSort(view CardView) {
+	if len(view.Sort) == 0 {
 		return
 	}
-	cols := h.columns(c, 168)
-	count := min(p.Len(), cols*2)
-	urls := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		if pl := p.Peek(i); pl != nil {
-			urls = append(urls, pl.Cover())
+	labels := make([]string, len(view.Sort))
+	at := 0
+	for i, option := range view.Sort {
+		labels[i] = option.Label
+		if option.Value == view.Current {
+			at = i
 		}
 	}
-	for _, url := range urls {
-		h.host.Artwork(url, 400)
-	}
+	ui.Row().Style(style.Margin(-6, 0, 18, 0), style.Align(style.Center), style.Gap(10)).Children(func() {
+		ui.Text("排序").Style(style.FontSize(12), style.TextColor(h.pal.muted))
+		selected := ui.NewSignal(at)
+		desktop.Segmented(selected, labels...).OnChange(func() {
+			if view.OnSort != nil {
+				view.OnSort(view.Sort[selected.Get()].Value)
+			}
+		})
+	})
 }
 
-func (h *Home) coverCard(c *ui.Context, name, cover string, playCount float64, sub string, play func()) bool {
-	p := paletteFor(c.Theme())
-	// From the top: a grid stretches the cards of a row as tall as the
-	// tallest, whose name or line under it takes two lines.
-	card := ui.ButtonBase(c).Column().Gap(10).AlignItems(ui.Stretch).Justify(ui.Start).FocusRing(false).Label(name)
-	hovered := card.Hovered()
-	card.Children(func() {
-		art := ui.Box(c).AspectRatio(1).Radius(10)
-		lift := ui.Pose{}
-		if hovered {
-			lift = ui.Pose{Y: -3}
-			art.Shadow(0, 12, 28, -6, p.cardShade)
-		} else {
-			art.Shadow(0, 2, 8, -2, p.cardShade)
+func (h *Home) coverCard(name, cover string, playCount float64, sub string, play func()) ui.Element {
+	return h.albumCard(name, sub, func() {
+		h.coverFill(cover, 400, 10)
+		if playCount > 0 {
+			ui.Row().Style(style.Position(style.Absolute), style.Top(8), style.Right(8), style.Padding(2, 7), style.Radius(999), style.Gap(3), style.Align(style.Center), style.Background(style.RGBA(0, 0, 0, 0.35)), style.TextColor(style.RGB(255, 255, 255))).Children(func() {
+				ui.Icon(iconHeadset).Style(style.Width(10), style.Height(10))
+				ui.Text(count(int(playCount))).Style(style.FontSize(10.5), style.FontWeight(600))
+			})
 		}
-		art.AnimatePose(lift, ui.Snappy)
+	}, play)
+}
+
+func (h *Home) albumCard(name, sub string, cover func(), play func()) ui.Element {
+	hovered := ui.NewSignal(false)
+	card := ui.ButtonBase().Style(style.Direction(style.Vertical), style.Gap(10), style.Align(style.Stretch), style.Justify(style.Start)).
+		FocusRing(false).Label(name).OnHover(func(on bool) { hovered.Set(on) })
+	card.Children(func() {
+		art := ui.Box().Style(style.AspectRatio(1), style.Radius(10))
+		h.liftCard(art, hovered.Get)
 		art.Children(func() {
-			h.coverFill(c, cover, 400, 10)
-			if playCount > 0 {
-				ui.Row(c).Absolute().Top(8).Right(8).Padding(2, 7).Radius(999).Gap(3).AlignItems(ui.Center).
-					Background(ui.RGBA(0, 0, 0, 0.35)).TextColor(ui.RGB(255, 255, 255)).Children(func() {
-					ui.Icon(c, iconHeadset).Size(10, 10)
-					ui.Text(c, plays(playCount)).FontSize(10.5).FontWeight(600)
-				})
-			}
-			h.coverPlayButton(c, hovered, play)
+			cover()
+			h.coverPlayButton(hovered.Get, play)
 		})
-		ui.Text(c, name).FontSize(13).FontWeight(500).MaxLines(2).LineHeight(1.35)
+		ui.Text(name).Style(style.FontSize(13), style.FontWeight(500), style.MaxLines(2), style.LineHeight(1.35))
 		if sub != "" {
-			ui.Text(c, sub).FontSize(12).TextColor(p.muted).SingleLine().Margin(-6, 0, 0, 0)
+			ui.Text(sub).Style(style.FontSize(12), style.TextColor(h.pal.muted), style.SingleLine(true), style.Margin(-6, 0, 0, 0))
 		}
 	})
-	return card.Clicked()
+	return card
 }
 
-func (h *Home) coverFill(c *ui.Context, url string, px int, radius float32) {
-	bmp, _ := h.host.Artwork(url, px)
-	box := ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(radius)
-	in := artIn(box, bmp)
-	if in < 1 {
-		box.Background(paletteFor(c.Theme()).hover)
-	}
-	box.Children(func() { artImage(c, bmp, radius, in) })
-}
-
-func (h *Home) coverPlayButton(c *ui.Context, shown bool, play func()) {
-	b := ui.ButtonBase(c.Key("play")).Absolute().Bottom(10).Right(10).Size(38, 38).Radius(999).Center().
-		Background(paletteFor(c.Theme()).accent).TextColor(ui.RGB(255, 255, 255)).Label("播放").FocusRing(false).
-		Shadow(0, 4, 12, 0, ui.RGBA(0, 0, 0, 0.3))
-	pose := ui.Pose{Fade: 1, Scale: 0.8, Y: 6}
-	if shown || b.Hovered() {
-		pose = ui.Pose{Scale: 1}
-		if b.Hovered() {
-			pose.Scale = 1.08
+func (h *Home) coverFill(url string, px int, radius float32) {
+	c := ui.Current()
+	p := paletteFor(c.Theme())
+	box := ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Radius(radius))
+	bitmap := pluginapi.ArtworkView(h.host, url, px, box)
+	fade := artwork.CoverFade(bitmap)
+	box.Style(style.Background(func() style.Color {
+		if fade.Get() < 1 {
+			return p.hover
 		}
+		return style.Transparent
+	}))
+	box.Children(func() { artwork.CoverImage(bitmap, radius, fade) })
+}
+
+func (h *Home) coverPlayButton(shown func() bool, play func()) {
+	if play == nil {
+		return
 	}
-	b.AnimatePose(pose, ui.Snappy)
-	b.Children(func() { ui.Icon(c, iconPlaySolid).Size(15, 15).Margin(0, 0, 0, 2) })
-	if b.Clicked() {
-		play()
-	}
+	c := ui.Current()
+	b := ui.ButtonBase().Key("play").Style(style.Position(style.Absolute), style.Bottom(10), style.Right(10), style.Width(38), style.Height(38), style.Radius(999), style.Align(style.Center), style.Justify(style.Center), style.Background(paletteFor(c.Theme()).accent), style.TextColor(style.RGB(255, 255, 255)), style.Shadow(style.BoxShadow{X: 0, Y: 4, Blur: 12, Color: style.RGBA(0, 0, 0, 0.3)})).
+		Label("播放").FocusRing(false).OnClick(play)
+	hovered := ui.NewSignal(false)
+	b.OnHover(func(on bool) { hovered.Set(on) })
+	y := ui.AnimateTo(func() float32 {
+		if shown() || hovered.Get() {
+			return 0
+		}
+		return 6
+	}, ui.Snappy)
+	scale := ui.AnimateTo(func() float32 {
+		switch {
+		case hovered.Get():
+			return 1.08
+		case shown():
+			return 1
+		default:
+			return 0.8
+		}
+	}, ui.Snappy)
+	opacity := ui.AnimateTo(func() float32 {
+		if shown() || hovered.Get() {
+			return 1
+		}
+		return 0
+	}, ui.Snappy)
+	b.Style(ui.LivePose(ui.AnimatedPose{Y: y, Scale: scale}), ui.LiveOpacity(opacity))
+	b.Children(func() { ui.Icon(iconPlaySolid).Style(style.Width(15), style.Height(15), style.Margin(0, 0, 0, 2)) })
 }

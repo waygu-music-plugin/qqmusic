@@ -42,7 +42,7 @@ func (h *Home) applicationMenu() *mygo.Menu {
 		{Label: "文件", Submenu: []*mygo.MenuItem{
 			{Label: "新建歌单…", Accelerator: "CmdOrCtrl+N", Click: run(func() {
 				h.host.ShowMain()
-				h.nowPlaying = false
+				h.setNowPlaying(false)
 				if h.state.Profile() == nil {
 					h.openLogin()
 					return
@@ -71,7 +71,7 @@ func (h *Home) applicationMenu() *mygo.Menu {
 			mygo.Separator(),
 			{Label: "正在播放", Accelerator: "CmdOrCtrl+L", Click: run(func() {
 				h.host.ShowMain()
-				h.nowPlaying = !h.nowPlaying && h.host.Playback().Current() != nil
+				h.setNowPlaying(!h.nowPlaying && h.host.Playback().Current() != nil)
 			})},
 		}},
 		{Label: "窗口", Submenu: []*mygo.MenuItem{

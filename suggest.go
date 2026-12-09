@@ -5,9 +5,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/waygu-music-plugin/sdk/pluginapi"
 	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
+	"github.com/waygu-music-plugin/sdk/pluginapi"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -46,7 +47,7 @@ func (h *Home) suggestFor(q string) {
 			if err == nil {
 				h.suggest.items = suggestionList(res)
 			}
-			h.host.Invalidate()
+			h.suggestionUpdate.Set(h.suggestionUpdate.Peek() + 1)
 		})
 	})
 }
@@ -59,6 +60,9 @@ func (h *Home) dismissSuggestions() {
 		h.suggest.cancel()
 	}
 	h.suggest = suggestState{gen: h.suggest.gen + 1}
+	if h.suggestionUpdate != nil {
+		h.suggestionUpdate.Set(h.suggestionUpdate.Peek() + 1)
+	}
 }
 
 func suggestionList(res backend.Suggestions) []suggestItem {
@@ -95,97 +99,79 @@ func suggestionList(res backend.Suggestions) []suggestItem {
 	return out[:min(len(out), 10)]
 }
 
-func (h *Home) searchField(c *ui.Context) {
-	t := c.Theme()
-	field := ui.Row(c).Height(32).PaddingX(10).Gap(7).Radius(9).AlignItems(ui.Center).Margin(0, 0, 14, 0)
-	if c.Focused(h.searchBox) {
-		field.Background(t.Background).Shadow(0, 0, 0, 3, t.Accent.Alpha(0.25)).Border(1, t.Accent.Alpha(0.6))
-	} else {
-		field.Background(t.Text.Alpha(0.035)).Border(1, t.Border)
-	}
+func (h *Home) searchField() {
+	field := ui.Row().Style(s.Height(32), s.Padding(0, 10), s.Gap(7), s.Radius(9), s.Align(s.Center), s.Margin(0, 0, 14, 0), s.BorderWidth(1))
+	field.Style(s.Dynamic(func() s.Attr {
+		if h.searchInput.Focused() {
+			return s.Of(s.Background(s.Palette.Background), s.BorderColor(s.Palette.Accent.Alpha(.6)), s.Shadow(s.BoxShadow{Spread: 3, Color: s.Palette.Accent.Alpha(.25)}))
+		}
+		return s.Of(s.Background(s.Palette.Text.Alpha(.035)), s.BorderColor(s.Palette.Border))
+	}))
 	field.Children(func() {
-		ui.Icon(c, iconSearch).Size(14, 14).TextColor(t.TextMuted)
-		cb := ui.ComboboxBase(c.Key("qq-search"), &h.query)
-		in := cb.Input.Bind(&h.searchBox).Placeholder("搜索 QQ 音乐").Label("搜索").FontSize(13).Grow(1).MinWidth(0)
-		q := strings.TrimSpace(h.query)
-		var history []string
-		if h.preferences != nil {
-			history = h.preferences.SearchHistory
-		}
-		if q == "" {
-			h.dismissSuggestions()
-			if len(history) == 0 || !c.Focused(h.searchBox) {
-				cb.SetOpen(false)
-			}
-		} else {
-			h.suggestFor(q)
-		}
-		items := map[string]suggestItem{}
-		if q != "" {
-			for _, item := range h.suggest.items {
-				items[item.key] = item
-			}
-		}
-		cb.Popup(func(panel ui.Element) {
-			panel.AttachTo(field, ui.AnchorBottomStart, ui.AnchorTopStart).
-				Width(360).Padding(6).Margin(8, 0, 0, 0).Radius(12).
-				Background(t.Background).Border(1, t.Border).Shadow(0, 8, 24, -4, ui.RGBA(0, 0, 0, 0.2))
-			option := func(key, label string) ui.Element {
-				row := cb.Item(key).MinHeight(36).Padding(6, 10).Gap(10).Radius(7).AlignItems(ui.Center).Label(label)
-				if row.Highlighted() {
-					row.Background(t.Text.Alpha(0.06))
-				}
-				return row
+		ui.Icon(iconSearch).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+		query := ui.NewSignal(h.query)
+		cb := ui.ComboboxBase(query)
+		cb.Input.Placeholder("搜索 QQ 音乐").OnSubmit(func() { h.submitSearch(query.Get()) })
+		cb.Input.Element.Ref(&h.searchInput).Key("qq-search").Label("搜索").Style(s.FontSize(13), s.Grow(1), s.MinWidth(0))
+		ui.Watch(query.Get, func(text, _ string) {
+			q := strings.TrimSpace(text)
+			if !cb.Input.Element.Focused() {
+				return
 			}
 			if q == "" {
-				if len(history) > 0 {
-					panel.Label("最近搜索")
-					for _, past := range history {
-						past := past
-						option("history:"+past, past).Children(func() {
-							ui.Icon(c, iconSearch).Size(13, 13).TextColor(t.TextMuted)
-							ui.Text(c, past).FontSize(13).SingleLine().Grow(1)
-						})
-					}
-				}
+				h.dismissSuggestions()
 				return
 			}
-			option("query", "搜索“"+q+"”").Children(func() {
-				ui.Icon(c, iconSearch).Size(13, 13).TextColor(t.TextMuted)
-				ui.Text(c, "搜索“"+q+"”").FontSize(13).FontWeight(500).SingleLine().Shrink(1).MinWidth(0)
-			})
-			if len(h.suggest.items) > 0 {
-				panel.Label("搜索建议")
-			}
-			for _, item := range h.suggest.items {
-				item := item
-				option(item.key, item.name).Children(func() {
-					ui.Text(c, item.name).FontSize(13).FontWeight(500).SingleLine().Shrink(1).MinWidth(0).Grow(1)
-					if item.detail != "" {
-						ui.Text(c, item.detail).FontSize(12).TextColor(t.TextMuted).SingleLine().Shrink(1)
-					}
-					ui.Text(c, item.kind).FontSize(11).TextColor(t.TextMuted)
+			h.suggestFor(q)
+		})
+		ui.OnCleanup(h.dismissSuggestions)
+		cb.Popup(func(panel ui.Element) {
+			panel.Style(s.Width(360), s.Padding(6), s.Radius(12), s.Background(s.Palette.Background),
+				s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: s.RGBA(0, 0, 0, .2)}))
+			option := func(key, label string, choose func()) ui.Element {
+				return cb.Item(key).Key(key).Style(s.MinHeight(36), s.Padding(6, 10), s.Gap(10), s.Radius(7), s.Align(s.Center), s.Checked(s.Background(s.Palette.Text.Alpha(.06)))).Label(label).OnClick(func() {
+					choose()
+					query.Set(h.query)
 				})
 			}
-		})
-		if key, ok := cb.Chosen(); ok {
-			cb.SetOpen(false)
-			if item, found := items[key]; found {
-				h.Open(item.route)
-				if item.route.Page == PageSearch {
-					h.startSearch(item.name)
+			queryText := func() string { return strings.TrimSpace(query.Get()) }
+			ui.DynamicOn(queryText, func(q string) {
+				if q == "" {
+					if h.preferences == nil {
+						return
+					}
+					for _, past := range h.preferences.SearchHistory {
+						option("history:"+past, past, func() { h.submitSearch(past) }).Children(func() {
+							ui.Icon(iconSearch).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+							ui.Text(past).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+						})
+					}
+					return
 				}
-				h.navigate(h.route)
-				return
-			}
-			if strings.HasPrefix(key, "history:") {
-				h.submitSearch(strings.TrimPrefix(key, "history:"))
-			} else if key == "query" {
-				h.submitSearch(q)
-			}
-		} else if in.Submitted() {
-			h.submitSearch(q)
-		}
+				option("query", "搜索“"+q+"”", func() { h.submitSearch(q) }).Children(func() {
+					ui.Icon(iconSearch).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
+					ui.Text("搜索“"+q+"”").Style(s.FontSize(13), s.FontWeight(500), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
+				})
+				ui.Dynamic(func() {
+					h.suggestionUpdate.Get()
+					for _, item := range h.suggest.items {
+						option(item.key, item.name, func() {
+							if item.route.Page == PageSearch {
+								h.submitSearch(item.name)
+							} else {
+								h.navigate(item.route)
+							}
+						}).Children(func() {
+							ui.Text(item.name).Style(s.FontSize(13), s.FontWeight(500), s.SingleLine(true), s.Shrink(1), s.MinWidth(0), s.Grow(1))
+							if item.detail != "" {
+								ui.Text(item.detail).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.Shrink(1))
+							}
+							ui.Text(item.kind).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+						})
+					}
+				})
+			})
+		}, ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 8})
 	})
 }
 

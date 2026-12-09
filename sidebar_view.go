@@ -3,131 +3,147 @@ package qqmusic
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/waygu-music-plugin/sdk/pluginapi"
+	"github.com/waygu-music-plugin/sdk/pluginapi/artwork"
 )
 
-func (h *Home) navItem(c *ui.Context, icon *ui.SVG, label string, r Route) {
+func (h *Home) navItem(icon *ui.SVG, label string, r Route) {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	selected := h.route == r && !h.nowPlaying
-	b := ui.ButtonBase(c.Key("platform-" + label)).Height(34).PaddingX(10).Gap(10).Radius(8).
-		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(label)
-	bg := ui.Transparent
-	if selected {
-		bg = p.press
-	} else if b.Hovered() {
-		bg = p.hover
-	}
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
-	color := p.text
-	if selected {
-		color = p.accent
+	selected := func() bool { return h.navigation.Get().route == r && !h.nowPlayingSignal().Get() }
+	b := ui.ButtonBase().Key("platform-"+label).Style(s.Height(34), s.Padding(0, 10), s.Gap(10), s.Radius(8), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(label)
+	hover := ui.NewSignal(false)
+	b.OnHover(hover.Set)
+	bg := ui.AnimateColorTo(func() s.Color { return sidebarRowColor(selected(), hover.Get(), p) }, ui.Animation{Duration: 120 * time.Millisecond})
+	b.Style(s.Background(bg.Get))
+	color := func() s.Color {
+		if selected() {
+			return p.accent
+		}
+		return p.text
 	}
 	b.Children(func() {
-		ui.Icon(c, icon).Size(17, 17).TextColor(color)
-		ui.Text(c, label).FontSize(13.5).FontWeight(500).TextColor(p.text)
+		ui.Icon(icon).Style(s.Width(17), s.Height(17), s.TextColor(color))
+		ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(500), s.TextColor(p.text))
 	})
-	if b.Clicked() {
+	b.OnClick(func() {
 		h.navigate(r)
-	}
+	})
 }
 
-func playlistHeader(c *ui.Context, create func()) {
+func sidebarRowColor(selected, hover bool, p palette) s.Color {
+	if selected {
+		return p.press
+	}
+	if hover {
+		return p.hover
+	}
+	return s.Transparent
+}
+
+func playlistHeader(create func()) {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	ui.Row(c).AlignItems(ui.Center).Margin(18, 4, 6, 10).Children(func() {
-		ui.Text(c, "歌单").FontSize(11.5).FontWeight(600).TextColor(p.faint).Grow(1)
-		if create != nil && iconButton(c.Key("platform-new-playlist"), iconPlus, 13, p.faint, "新建歌单").Clicked() {
-			create()
+	ui.Row().Style(s.Align(s.Center), s.Margin(18, 4, 6, 10)).Children(func() {
+		ui.Text("歌单").Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(p.faint), s.Grow(1))
+		if create != nil {
+			iconButton(iconPlus, 13, p.faint, "新建歌单").OnClick(func() {
+				create()
+			})
 		}
 	})
 }
 
-func (h *Home) playlistItem(c *ui.Context, key string, pl pluginapi.Playlist, selected bool, menu func(*ui.Menu), click func()) {
+func (h *Home) playlistItem(key string, pl pluginapi.Playlist, selected func() bool, menu func(*ui.Menu), click func()) {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	b := ui.ButtonBase(c.Key(key)).Height(34).PaddingX(8).Gap(10).Radius(8).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(pl.Name)
-	if selected {
-		b.Background(p.press)
-	} else if b.Hovered() {
-		b.Background(p.hover)
-	}
+	b := ui.ButtonBase().Key(key).Style(s.Height(34), s.Padding(0, 8, 0, 8), s.Gap(10), s.Radius(8), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(pl.Name)
+	hover := ui.NewSignal(false)
+	b.OnHover(hover.Set).Style(s.Background(func() s.Color { return sidebarRowColor(selected(), hover.Get(), p) }))
 	b.Children(func() {
-		h.cover(c, pl.Cover(), 80, 22, 5)
-		ui.Text(c, pl.Name).FontSize(13).SingleLine().Shrink(1).MinWidth(0)
+		h.cover(pl.Cover(), 80, 22, 5)
+		ui.Text(pl.Name).Style(s.FontSize(13), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 	})
 	if menu != nil {
 		b.ContextMenu(menu)
 	}
-	if b.Clicked() && click != nil {
-		click()
-	}
+	b.OnClick(func() {
+		if click != nil {
+			click()
+		}
+	})
 }
 
-func (h *Home) accountRow(c *ui.Context, avatar, username, status string, actions []AccountAction) {
+func (h *Home) accountRow(avatar, username, status string, actions []AccountAction) {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	b := ui.ButtonBase(c.Key("platform-account")).Height(40).PaddingX(8).Gap(10).Radius(10).
-		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(username)
-	if b.Hovered() || h.accountOpen {
-		b.Background(p.hover)
-	}
+	b := ui.ButtonBase().Key("platform-account").Style(s.Height(40), s.Padding(0, 8, 0, 8), s.Gap(10), s.Radius(10), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(username)
+	hover := ui.NewSignal(false)
+	b.OnHover(hover.Set).Style(s.Background(func() s.Color {
+		if hover.Get() || h.accountOpen.Get() {
+			return p.hover
+		}
+		return s.Transparent
+	}))
 	b.Expanded(h.accountOpen).Children(func() {
 		if avatar != "" {
-			h.avatar(c, avatar, 26, p.press)
+			h.avatar(avatar, 26, p.press)
 		} else {
-			ui.Box(c).Size(26, 26).Radius(13).Background(p.press).Center().Children(func() {
-				ui.Icon(c, iconUser).Size(14, 14).TextColor(p.muted)
+			ui.Box().Style(s.Width(26), s.Height(26), s.Radius(13), s.Background(p.press), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Icon(iconServer).Style(s.Width(14), s.Height(14), s.TextColor(p.muted))
 			})
 		}
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, username).FontSize(13).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text(username).Style(s.FontSize(13), s.FontWeight(600), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 			if status != "" {
-				ui.Text(c, status).FontSize(11.5).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
+				ui.Text(status).Style(s.FontSize(11.5), s.TextColor(p.faint), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 			}
 		})
-		ui.Icon(c, iconUpDown).Size(13, 13).TextColor(p.faint)
+		ui.Icon(iconUpDown).Style(s.Width(13), s.Height(13), s.TextColor(p.faint))
 	})
-	if b.Clicked() {
-		h.accountOpen = !h.accountOpen
-	}
+	b.OnClick(func() {
+		h.accountOpen.Set(!h.accountOpen.Get())
+	})
 	pop := popoverColors(p.dark)
-	ui.PopoverBase(c.Key("platform-account-menu"), b, &h.accountOpen, func(panel ui.Element) {
-		panel.AttachTo(b, ui.AnchorTopStart, ui.AnchorBottomStart).Margin(0, 0, 6, 0).Padding(5).Gap(1).
-			Radius(12).Background(pop.fill).Border(0.5, pop.edge).Shadow(0, 8, 24, -4, ui.RGBA(0, 0, 0, 0.2)).
-			Role(ui.RoleMenu).FocusGroup(ui.Vertical).Label("账户").TransformOrigin(0.5, 1).
-			Transition(ui.ElementTransition{Animation: &ui.Snappy, Enter: &ui.Motion{Scale: 0.96, Y: 4}, Exit: &ui.Motion{Scale: 0.98}})
-		if w := b.Bounds().W; w > 0 {
-			panel.Width(w)
-		}
+	ui.PopoverBase(b, h.accountOpen, func(panel ui.Element) {
+		panel.Key("platform-account-menu").Role(ui.RoleMenu).FocusGroup(ui.Vertical).Label("账户").Style(
+			s.Padding(5), s.Gap(1), s.Radius(12), s.Background(pop.fill), s.BorderWidth(.5), s.BorderColor(pop.edge),
+			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: s.RGBA(0, 0, 0, .2)}),
+			s.Origin(.5, 1), ui.Animate(&ui.Transition{Animation: ui.Snappy}),
+			s.Enter(s.Scale(.96), s.Y(4)), s.Exit(s.Scale(.98)),
+		)
 		for i, action := range actions {
 			if action.Separator && i > 0 {
-				ui.Box(c).Height(0.5).Margin(4, 8).Background(pop.edge)
+				ui.Box().Style(s.Height(0.5), s.Margin(4, 8), s.Background(pop.edge))
 			}
-			item := menuItem(c, action.Icon, action.Label, action.Shortcut)
+			item := menuItem(action.Icon, action.Label, action.Shortcut)
 			if action.Danger {
-				item.TextColor(p.accent)
+				item.Style(s.TextColor(p.accent))
 			}
-			if item.Clicked() {
-				h.accountOpen = false
+			item.OnClick(func() {
+				h.accountOpen.Set(false)
 				if action.Action != nil {
 					action.Action()
 				}
-			}
+			})
 		}
-	})
+	}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 6, MatchWidth: true})
+
 }
 
-func menuItem(c *ui.Context, icon *ui.SVG, label, shortcut string) ui.Element {
+func menuItem(icon *ui.SVG, label, shortcut string) ui.Element {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	b := ui.ButtonBase(c.Key(label)).Role(ui.RoleMenuItem).Label(label).Height(30).PaddingX(8).Gap(9).Radius(7).
-		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false)
-	if b.Hovered() || b.FocusVisible() {
-		b.Background(p.press)
-	}
+	b := ui.ButtonBase().Key(label).Role(ui.RoleMenuItem).Label(label).Style(s.Height(30), s.Padding(0, 8, 0, 8), s.Gap(9), s.Radius(7), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false)
+	b.Style(s.Hover(s.Background(p.press)), s.FocusVisible(s.Background(p.press)))
 	b.Children(func() {
-		ui.Icon(c, icon).Size(15, 15).TextColor(p.muted)
-		ui.Text(c, label).FontSize(13).Grow(1)
+		ui.Icon(icon).Style(s.Width(15), s.Height(15), s.TextColor(p.muted))
+		ui.Text(label).Style(s.FontSize(13), s.Grow(1))
 		if shortcut != "" {
-			ui.Text(c, shortcut).FontSize(12).TextColor(p.faint)
+			ui.Text(shortcut).Style(s.FontSize(12), s.TextColor(p.faint))
 		}
 	})
 	return b
@@ -135,12 +151,21 @@ func menuItem(c *ui.Context, icon *ui.SVG, label, shortcut string) ui.Element {
 
 // popover holds the colors of a popover as AppKit draws them.
 type popover struct {
-	fill, edge, track, knob ui.Color
+	fill, edge, track, knob s.Color
 }
 
 func popoverColors(dark bool) popover {
 	if dark {
-		return popover{fill: ui.Hex("#2b2b2e"), edge: ui.RGBA(255, 255, 255, 0.14), track: ui.RGBA(255, 255, 255, 0.16), knob: ui.Hex("#ececec")}
+		return popover{fill: s.Hex("#2b2b2e"), edge: s.RGBA(255, 255, 255, 0.14), track: s.RGBA(255, 255, 255, 0.16), knob: s.Hex("#ececec")}
 	}
-	return popover{fill: ui.Hex("#f6f6f6"), edge: ui.RGBA(0, 0, 0, 0.12), track: ui.RGBA(0, 0, 0, 0.12), knob: ui.Hex("#ffffff")}
+	return popover{fill: s.Hex("#f6f6f6"), edge: s.RGBA(0, 0, 0, 0.12), track: s.RGBA(0, 0, 0, 0.12), knob: s.Hex("#ffffff")}
+}
+
+func (h *Home) avatar(url string, size float32, placeholder s.Color) {
+	box := ui.Box().Style(s.Width(size), s.Height(size), s.Radius(999), s.Background(placeholder))
+	bitmap := pluginapi.ArtworkView(h.host, url, 80, box)
+	fade := artwork.CoverFade(bitmap)
+	box.Children(func() {
+		artwork.CoverImage(bitmap, 999, fade)
+	})
 }

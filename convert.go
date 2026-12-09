@@ -4,9 +4,9 @@ import (
 	"strconv"
 	"time"
 
+	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 	"github.com/waygu-music-plugin/sdk/pluginapi/paging"
-	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
 )
 
 func track(t backend.Track) pluginapi.Track {
@@ -177,7 +177,7 @@ func staticTracks(in []pluginapi.Track) *trackList {
 // come into view.
 func lazyTracks(p *paging.Pager[pluginapi.Track]) *trackList {
 	return &trackList{
-		Total: p.Total, Len: p.Len, At: p.At,
+		pager: p, Total: p.Total, Len: p.Len, At: p.At,
 		Retry: p.Retry, Failed: func() bool { return p.FailedAt(0) },
 	}
 }

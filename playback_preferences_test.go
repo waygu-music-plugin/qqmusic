@@ -24,7 +24,7 @@ func TestQQSettingsStayInPlatformNamespace(t *testing.T) {
 	if !haveLabel {
 		t.Fatal("cannot locate the normalization control")
 	}
-	tt.ClickAt(560-28-16-12, label.Y+label.H)
+	tt.ClickAt(ui.Point{X: 560 - 28 - 16 - 12, Y: label.Y + label.H})
 	tt.Frame()
 	if err := h.Preferences.Load(prefs); err != nil {
 		t.Fatal(err)

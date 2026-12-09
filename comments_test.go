@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/waygu-music-plugin/sdk/pluginapi"
 	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
+	"github.com/waygu-music-plugin/sdk/pluginapi"
 )
 
 type commentTestHost struct {

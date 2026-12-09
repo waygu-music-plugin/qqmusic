@@ -1,121 +1,109 @@
 package qqmusic
 
 import (
+	"slices"
+
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 )
 
-func (h *Home) castButton(c *ui.Context, pal palette) {
-	state := h.host.Casting()
-	if !state.Available {
-		return
-	}
+func (h *Home) castButton(pal palette) {
+	read := pluginapi.CastingView(h.host)
+	ui.Show(func() bool { return read().Available }, func() {
+		if h.castOpen == nil {
+			h.castOpen = ui.NewSignal(false)
+		}
+		h.castMenu(pal, h.castOpen, read)
+	})
+}
 
-	color := pal.muted
-	if state.Sending {
-		color = pal.accent
-	}
-
-	b := iconButton(c.Key("cast-button"), iconCast, 16, color, "无线投送 (DLNA)")
-	if b.Clicked() {
-		h.castOpen = !h.castOpen
-		if h.castOpen {
+func (h *Home) castMenu(pal palette, open *ui.Signal[bool], read func() pluginapi.CastingState) {
+	button := iconButton(iconCast, 16, pal.muted, "无线投送 (DLNA)")
+	button.Expanded(open).Style(s.TextColor(func() s.Color {
+		if read().Sending {
+			return pal.accent
+		}
+		return pal.muted
+	})).OnClick(func() {
+		open.Set(!open.Get())
+		if open.Get() {
 			h.host.ScanCastingDevices()
 		}
-	}
-
+	})
 	pop := popoverColors(pal.dark)
-	ui.PopoverBase(c.Key("cast-popover"), b, &h.castOpen, func(panel ui.Element) {
+	ui.PopoverBase(button, open, func(panel ui.Element) {
 		const arrow = 7
-		panel.AttachTo(b, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, arrow+3, 0).Width(240).Padding(12, 14).
-			Radius(12).Background(pop.fill).Border(0.5, pop.edge).Shadow(0, 8, 24, -4, ui.RGBA(0, 0, 0, 0.2)).
-			Gap(8).Label("无线投送")
-		panel.Draw(func(p *ui.Painter, r ui.Rect) {
+		panel.Key("cast-popover").Label("无线投送").Style(s.Width(240), s.Padding(12, 14), s.Radius(12),
+			s.Background(pop.fill), s.BorderWidth(.5), s.BorderColor(pop.edge), s.Gap(8),
+			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Spread: -4, Color: s.RGBA(0, 0, 0, .2)}),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
 			cx, foot := r.X+r.W/2, r.Y+r.H
-			tip := (&ui.Path{}).MoveTo(cx-arrow-1, foot-0.75).LineTo(cx-1.2, foot+arrow-1.2).
-				QuadTo(cx, foot+arrow, cx+1.2, foot+arrow-1.2).LineTo(cx+arrow+1, foot-0.75).Close()
+			tip := (&ui.Path{}).MoveTo(cx-arrow-1, foot-.75).LineTo(cx-1.2, foot+arrow-1.2).
+				QuadTo(cx, foot+arrow, cx+1.2, foot+arrow-1.2).LineTo(cx+arrow+1, foot-.75).Close()
 			p.FillPath(tip, pop.fill)
 			edge := (&ui.Path{}).MoveTo(cx-arrow-1, foot).LineTo(cx-1.2, foot+arrow-1.2).
 				QuadTo(cx, foot+arrow, cx+1.2, foot+arrow-1.2).LineTo(cx+arrow+1, foot)
-			p.StrokePath(edge, 0.5, pop.edge)
+			p.StrokePath(edge, .5, pop.edge)
 		})
-
-		// Header row
-		ui.Row(c).Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "投送至设备 (DLNA)").FontSize(12).FontWeight(600).TextColor(pal.text)
-			scanLabel := "刷新"
-			if state.Scanning {
-				scanLabel = "搜索中…"
-			}
-			refreshBtn := ui.ButtonBase(c.Key("refresh-dlna")).Padding(2, 6).Radius(4).Children(func() {
-				ui.Text(c, scanLabel).FontSize(11).TextColor(pal.accent)
+		ui.Row().Style(s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
+			ui.Text("投送至设备 (DLNA)").Style(s.FontSize(12), s.FontWeight(600), s.TextColor(pal.text))
+			ui.ButtonBase().Key("refresh-dlna").Style(s.Padding(2, 6), s.Radius(4)).
+				AccessDisabled(func() bool { return read().Scanning }).OnClick(h.host.ScanCastingDevices).Children(func() {
+				ui.Text(func() string {
+					if read().Scanning {
+						return "搜索中…"
+					}
+					return "刷新"
+				}).Style(s.FontSize(11), s.TextColor(pal.accent))
 			})
-			if refreshBtn.Clicked() && !state.Scanning {
-				h.host.ScanCastingDevices()
-			}
 		})
-
-		// Divider
-		ui.Box(c).Height(0.5).Background(pop.edge)
-
-		// Option 1: Local speaker
-		isLocal := !state.Sending
-		localRow := ui.ButtonBase(c.Key("local-device")).Padding(6, 8).Radius(6).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconHeadset).Size(14, 14).TextColor(pal.muted)
-				ui.Text(c, "本机播放").FontSize(12.5).TextColor(pal.text)
-			})
-			if isLocal {
-				ui.Icon(c, iconCheck).Size(14, 14).TextColor(pal.accent)
-			}
-		})
-		if localRow.Clicked() {
-			h.host.SwitchPlaybackOutput("")
-			h.castOpen = false
-			h.host.Invalidate()
-		}
-
-		// Discovered DLNA devices
-		devices := state.Devices
-		active := state.Active
-
-		// Always retain the currently active device in the view so background scans never cause it to disappear
-		if active != nil {
-			found := false
-			for _, d := range devices {
-				if d.ID == active.ID || d.Name == active.Name {
-					found = true
-					break
-				}
-			}
-			if !found {
-				devices = append([]pluginapi.CastingDevice{*active}, devices...)
-			}
-		}
-
-		for _, d := range devices {
-			dev := d
-			isActive := active != nil && (active.ID == dev.ID || active.Name == dev.Name)
-			dRow := ui.ButtonBase(c.Key("dev-"+dev.ID)).Padding(6, 8).Radius(6).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
-					ui.Icon(c, iconCast).Size(14, 14).TextColor(pal.muted)
-					ui.Text(c, dev.Name).FontSize(12.5).TextColor(pal.text).SingleLine()
-				})
-				if isActive {
-					ui.Icon(c, iconCheck).Size(14, 14).TextColor(pal.accent)
-				}
-			})
-			if dRow.Clicked() {
+		ui.Box().Style(s.Height(.5), s.Background(pop.edge))
+		addDevice := func(key string, dev pluginapi.CastingDevice, glyph *ui.SVG, selected func() bool) {
+			ui.ButtonBase().Key(key).Style(s.Padding(6, 8), s.Radius(6), s.Align(s.Center), s.Justify(s.SpaceBetween)).
+				Label(dev.Name).OnClick(func() {
 				h.host.SwitchPlaybackOutput(dev.ID)
-				h.castOpen = false
-				h.host.Invalidate()
+				open.Set(false)
+			}).Children(func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Shrink(1), s.MinWidth(0)).Children(func() {
+					ui.Icon(glyph).Style(s.Width(14), s.Height(14), s.TextColor(pal.muted))
+					ui.Text(dev.Name).Style(s.FontSize(12.5), s.TextColor(pal.text), s.SingleLine(true))
+				})
+				ui.Show(selected, func() {
+					ui.Icon(iconCheck).Style(s.Width(14), s.Height(14), s.TextColor(pal.accent))
+				})
+			})
+		}
+		addDevice("local-device", pluginapi.CastingDevice{Name: "本机播放"}, iconHeadset, func() bool {
+			return !read().Sending
+		})
+		devices := ui.NewMemoFunc(func() []pluginapi.CastingDevice {
+			state := read()
+			if active := state.Active; active != nil && !slices.ContainsFunc(state.Devices, func(d pluginapi.CastingDevice) bool {
+				return d.ID == active.ID || d.Name == active.Name
+			}) {
+				return append([]pluginapi.CastingDevice{*active}, state.Devices...)
 			}
+			return state.Devices
+		}, slices.Equal)
+		ui.For(devices.Get, func(d pluginapi.CastingDevice) string { return d.ID }, func(d pluginapi.CastingDevice) {
+			addDevice("dev-"+d.ID, d, iconCast, func() bool {
+				active := read().Active
+				return active != nil && (active.ID == d.ID || active.Name == d.Name)
+			})
+		})
+		message := func() string {
+			state := read()
+			if text := state.ScanTask.Message; text != "" {
+				return text
+			}
+			if !state.Scanning && len(devices.Get()) == 0 {
+				return "未发现局域网音响/电视设备"
+			}
+			return ""
 		}
-
-		if state.ScanTask.Message != "" {
-			ui.Text(c, state.ScanTask.Message).FontSize(11).TextColor(pal.muted).Padding(6, 4)
-		} else if len(devices) == 0 && !state.Scanning {
-			ui.Text(c, "未发现局域网音响/电视设备").FontSize(11).TextColor(pal.muted).Padding(6, 4)
-		}
-	})
+		ui.Show(func() bool { return message() != "" }, func() {
+			ui.Text(message).Style(s.FontSize(11), s.TextColor(pal.muted), s.Padding(6, 4))
+		})
+	}, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 10})
 }

@@ -10,7 +10,7 @@ import (
 // songShelfPager keeps full pages at the end by overlapping the preceding page.
 type songShelfPager struct {
 	page, size, total int
-	previous, next    ui.Handle
+	view              *ui.Signal[int]
 	wheelAt           time.Time
 	wheelX            float32
 	wheelUsed         bool
@@ -45,11 +45,15 @@ func (p *songShelfPager) move(delta int) bool {
 		return false
 	}
 	p.page = page
+	if p.view != nil {
+		p.view.Set(page)
+	}
 	return true
 }
 
-func (p *songShelfPager) scroll(ev ui.InputEvent) bool {
-	if ev.Kind != ui.InputScroll || ev.Mods != 0 || p.pages() < 2 || math.Abs(float64(ev.DX)) <= math.Abs(float64(ev.DY)) {
+func (p *songShelfPager) scroll(ev ui.ScrollEvent) bool {
+
+	if ev.Mods != 0 || p.pages() < 2 || math.Abs(float64(ev.DX)) <= math.Abs(float64(ev.DY)) {
 		return false
 	}
 	// One touchpad gesture changes one page. Ignore its momentum rather than
@@ -57,10 +61,11 @@ func (p *songShelfPager) scroll(ev ui.InputEvent) bool {
 	if ev.Momentum {
 		return true
 	}
-	if ev.Time.Sub(p.wheelAt) > 180*time.Millisecond || ev.DX*p.wheelX < 0 {
+	now := time.Now()
+	if now.Sub(p.wheelAt) > 180*time.Millisecond || ev.DX*p.wheelX < 0 {
 		p.wheelX, p.wheelUsed = 0, false
 	}
-	p.wheelAt = ev.Time
+	p.wheelAt = now
 	p.wheelX += ev.DX
 	if !p.wheelUsed && (math.Abs(float64(p.wheelX)) >= 48 || !ev.Precise) {
 		direction := 1
@@ -71,4 +76,11 @@ func (p *songShelfPager) scroll(ev ui.InputEvent) bool {
 		p.wheelUsed = true
 	}
 	return true
+}
+
+func (p *songShelfPager) readPage() int {
+	if p.view == nil {
+		p.view = ui.NewSignal(p.page)
+	}
+	return p.view.Get()
 }

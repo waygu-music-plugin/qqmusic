@@ -76,10 +76,8 @@ func Start(start pluginapi.Startup) pluginapi.Adapter {
 	return adapter
 }
 
-func (h *Home) settingsWindow(c *ui.Context) {
-	if message := h.host.TakeToast(); message != "" {
-		c.Toast(message)
-	}
-	c.OnShortcut(ui.Cmd, ui.KeyW, h.host.CloseSettings)
-	h.Settings(c)
+func (h *Home) settingsWindow() {
+
+	ui.Shortcut(ui.Cmd, ui.KeyW, h.host.CloseSettings)
+	h.Settings()
 }

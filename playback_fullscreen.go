@@ -3,6 +3,7 @@ package qqmusic
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -30,9 +31,8 @@ type playbackFullscreen struct {
 	target fullscreenTransition
 	since  time.Time
 
-	restoreUntil       time.Time
-	pointerX, pointerY float32
-	pointerNear        bool
+	full    *ui.Signal[bool]
+	pending *ui.Signal[fullscreenTransition]
 }
 
 func (f *playbackFullscreen) bind(window playbackWindow, redraw func()) {
@@ -43,10 +43,11 @@ func (f *playbackFullscreen) bind(window playbackWindow, redraw func()) {
 		f.restore()
 		f.stop()
 	}
-	*f = playbackFullscreen{window: window}
+	*f = playbackFullscreen{window: window, full: ui.NewSignal(window.IsFullScreen()), pending: ui.NewSignal(fullscreenIdle)}
 	offEnter := window.OnEnterFullScreen(func() {
 		cancelled := f.target == fullscreenEntering && !f.owned
 		f.target = fullscreenIdle
+		f.publish()
 		if cancelled {
 			f.request(fullscreenLeaving)
 		}
@@ -54,7 +55,7 @@ func (f *playbackFullscreen) bind(window playbackWindow, redraw func()) {
 	})
 	offLeave := window.OnLeaveFullScreen(func() {
 		f.owned, f.target = false, fullscreenIdle
-		f.restoreUntil = time.Time{}
+		f.publish()
 		redraw()
 	})
 	f.stop = func() {
@@ -65,6 +66,7 @@ func (f *playbackFullscreen) bind(window playbackWindow, redraw func()) {
 
 func (f *playbackFullscreen) request(target fullscreenTransition) {
 	f.target, f.since = target, time.Now()
+	f.publish()
 	f.window.SetFullScreen(target == fullscreenEntering)
 }
 
@@ -74,6 +76,7 @@ func (f *playbackFullscreen) expire() {
 		if !f.window.IsFullScreen() {
 			f.owned = false
 		}
+		f.publish()
 	}
 }
 
@@ -101,77 +104,86 @@ func (f *playbackFullscreen) escape() bool {
 
 // restore only unwinds fullscreen that was entered through the playback view.
 func (f *playbackFullscreen) restore() {
-	f.restoreUntil = time.Time{}
 	if f.owned {
 		f.escape()
 	}
 }
 
-// Only changes in pointer position renew the timer. Drawing lyrics or hovering
-// in place must let the control disappear even when the playback view is busy.
-func (f *playbackFullscreen) showRestore(c *ui.Context, zone ui.Element) bool {
-	x, y, near := zone.PointerPosition()
-	now := c.Now()
-	if f.restoreUntil.IsZero() || near && (!f.pointerNear || x != f.pointerX || y != f.pointerY) {
-		f.restoreUntil = now.Add(restoreIdleDelay)
-	}
-	f.pointerX, f.pointerY, f.pointerNear = x, y, near
-	if left := f.restoreUntil.Sub(now); left > 0 {
-		c.After(left)
-		return true
-	}
-	return false
+func (f *playbackFullscreen) publish() {
+	f.full.Set(f.window.IsFullScreen() || f.target == fullscreenEntering)
+	f.pending.Set(f.target)
 }
 
-func (f *playbackFullscreen) button(c *ui.Context, w float32, pointerIn, canEnter bool) {
+func (f *playbackFullscreen) button(width func() float32, pointerIn, canEnter func() bool) {
+	c := ui.Current()
 	if f.window == nil {
 		return
 	}
-	f.expire()
-	if f.target != fullscreenIdle {
-		c.After(fullscreenTimeout - time.Since(f.since))
-	}
-	top, right := topBar(c), npSideX(w)
-	full := f.window.IsFullScreen() || f.target == fullscreenEntering
-	if full {
-		// The upper-right region tracks motion even while the button is hidden.
-		// Its button keeps the same offsets as in the windowed view.
-		zone := ui.Box(c.Key("fullscreen-restore-zone")).Absolute().Top(0).Right(0).
-			Size(right+100, top+npTabsHeight+24)
-		if f.showRestore(c, zone) {
-			zone.Children(func() { f.control(c, top, right, true, true) })
+	var timeout func()
+	ui.Watch(f.pending.Get, func(target, _ fullscreenTransition) {
+		if timeout != nil {
+			timeout()
+			timeout = nil
 		}
-		return
-	}
-	f.restoreUntil = time.Time{}
-	if canEnter {
-		f.control(c, top, right, pointerIn, false)
-	}
+		if target != fullscreenIdle {
+			timeout = c.After(fullscreenTimeout, f.expire)
+		}
+	})
+	ui.OnCleanup(func() {
+		if timeout != nil {
+			timeout()
+		}
+	})
+	top := topBar()
+	right := func() float32 { return npSideX(width()) }
+	ui.Show(f.full, func() {
+		restore := ui.NewSignal(true)
+		var stop func()
+		wake := func() {
+			restore.Set(true)
+			if stop != nil {
+				stop()
+			}
+			stop = c.After(restoreIdleDelay, func() { restore.Set(false) })
+		}
+		wake()
+		ui.OnCleanup(func() {
+			if stop != nil {
+				stop()
+			}
+		})
+		// The narrow corner stays able to notice motion after the button fades.
+		ui.Box().Key("fullscreen-restore-zone").Style(s.Position(s.Absolute), s.Top(0), s.Right(0),
+			s.Width(func() float32 { return right() + 100 }), s.Height(top+npTabsHeight+24),
+		).OnPointerMove(func(_, _ float32) { wake() }).Children(func() {
+			ui.Show(restore, func() { f.control(top, right, func() bool { return true }, true) })
+		})
+	}, func() {
+		ui.Show(canEnter, func() { f.control(top, right, pointerIn, false) })
+	})
 }
 
-func (f *playbackFullscreen) control(c *ui.Context, top, right float32, shown, full bool) {
+func (f *playbackFullscreen) control(top float32, right func() float32, shown func() bool, full bool) {
 	label, hint := "全屏", "进入全屏"
 	if full {
 		label, hint = "恢复", "恢复窗口（Esc）"
 	}
-	b := ui.ButtonBase(c.Key("playback-fullscreen")).Absolute().Top(top).Right(right).
-		Size(54, npTabsHeight).Center().Radius(999).FocusRing(false).Label(label).Tooltip(hint)
+	b := ui.ButtonBase().Key("playback-fullscreen").Style(s.Position(s.Absolute), s.Top(top), s.Right(right),
+		s.Width(54), s.Height(npTabsHeight), s.Align(s.Center), s.Justify(s.Center), s.Radius(999),
+		s.Hover(s.Background(white.Alpha(.06))),
+	).FocusRing(false).Label(label).Tooltip(hint)
 	if full {
-		fade := ui.Animation{Duration: 160 * time.Millisecond}
-		b.Transition(ui.ElementTransition{Animation: &fade, Enter: &ui.Motion{}, Exit: &ui.Motion{}})
+		b.Style(ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 160 * time.Millisecond}, Opacity: true}),
+			s.Enter(s.Opacity(0)), s.Exit(s.Opacity(0)))
 	}
-	bg, fg := ui.Transparent, white.Alpha(0.55)
-	if b.Hovered() {
-		bg, fg = white.Alpha(0.06), white.Alpha(0.85)
-	}
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
 	reveal(b, shown).Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(fg)
+		ui.Text(label).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(white.Alpha(.55)),
+			s.GroupHover(s.TextColor(white.Alpha(.85))))
 	})
-	if b.Clicked() {
+	b.OnClick(func() {
 		if !f.escape() {
 			f.owned = true
 			f.request(fullscreenEntering)
 		}
-	}
+	})
 }

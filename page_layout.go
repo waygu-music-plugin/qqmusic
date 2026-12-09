@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 )
@@ -18,8 +19,8 @@ const (
 	buttonsHeight   = topBarHeight + topEdgePad
 )
 
-func (h *Home) insets(c *ui.Context) (top, bottom float32) {
-	top = topBar(c)
+func (h *Home) insets() (top, bottom float32) {
+	top = topBar()
 	if runtime.GOOS == "darwin" {
 		// The edge reaches a little below the traffic lights' strip.
 		top += topEdgePad
@@ -27,67 +28,77 @@ func (h *Home) insets(c *ui.Context) (top, bottom float32) {
 	return top, playerBarHeight
 }
 
-func topBar(c *ui.Context) float32 {
+func topBar() float32 {
+	c := ui.Current()
 	if runtime.GOOS != "darwin" {
 		// The whole edge, which the buttons fill: what sits in the strip
 		// centers on their glyphs.
 		return buttonsHeight
 	}
-	return max(c.TitleBar().Height, topBarHeight)
+	return max(c.TitleBar().Get().Height, topBarHeight)
 }
 
-func (h *Home) startMark(c *ui.Context) {
-	b := ui.Box(c.Key("start-mark")).Height(0).Bounds()
-	if b.W > 0 {
-		top, _ := h.insets(c)
-		h.underTop = b.Y < top+pageGap-0.5
+func (h *Home) followScrollEdges(scroll *ui.ScrollState) {
+	if scroll == nil {
+		return
 	}
-}
-
-func (h *Home) endMark(c *ui.Context) {
-	b := ui.Box(c.Key("end-mark")).Height(0).Bounds()
-	if b.W > 0 {
-		_, height := c.Size()
-		_, bottom := h.insets(c)
-		h.underBottom = b.Y > height-bottom+0.5
+	type edges struct{ top, bottom bool }
+	read := func() edges {
+		y := scroll.Y()
+		return edges{y > .5, y < scroll.MaxY()-.5}
 	}
+	apply := func(e edges) { h.setEdges(e.top, e.bottom) }
+	apply(ui.Untrack(read))
+	ui.Watch(read, func(value, _ edges) { apply(value) })
 }
 
-func (h *Home) centered(c *ui.Context, err string, retry func()) {
-	top, bottom := h.insets(c)
-	ui.Column(c).Grow(1).Padding(top, 0, bottom, 0).Center().Gap(12).Children(func() {
-		ui.Text(c, err).TextColor(paletteFor(c.Theme()).muted).FontSize(13)
-		if retry != nil && ui.Button(c, "重试").Clicked() {
-			retry()
+func (h *Home) centered(err string, retry func()) {
+	h.setEdges(false, false)
+	c := ui.Current()
+	top, bottom := h.insets()
+
+	ui.Column().Style(style.Grow(1), style.Padding(top, 0, bottom, 0), style.Align(style.Center), style.Justify(style.Center), style.Gap(12)).Children(func() {
+
+		ui.Text(err).Style(style.TextColor(paletteFor(c.Theme()).muted), style.FontSize(13))
+
+		if retry != nil {
+			ui.Button("重试").OnClick(func() {
+				retry()
+			})
 		}
 	})
 }
 
-func (h *Home) listHeading(c *ui.Context, title, sub string) {
-	ui.Column(c).Gap(4).Margin(0, 0, 18, 0).Children(func() {
+func (h *Home) listHeading(title, sub string) {
+	c := ui.Current()
+	ui.Column().Style(style.Gap(4), style.Margin(0, 0, 18, 0)).Children(func() {
 		if sub != "" {
-			ui.Text(c, sub).FontSize(12).FontWeight(600).TextColor(paletteFor(c.Theme()).muted).LetterSpacing(0.4)
+
+			ui.Text(sub).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(paletteFor(c.Theme()).muted), style.LetterSpacing(0.4))
 		}
-		ui.Text(c, title).FontSize(30).FontWeight(700).LetterSpacing(-0.6)
+		ui.Text(title).Style(style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6))
 	})
 }
 
-func (h *Home) nowPlayingBars(c *ui.Context) {
+func (h *Home) nowPlayingBars() {
+	c := ui.Current()
 	color := paletteFor(c.Theme()).accent
-	ui.Box(c).Size(16, 14).Draw(func(p *ui.Painter, r ui.Rect) {
+	ui.Box().Style(style.Width(16), style.Height(14)).Draw(func(p *ui.Painter, r ui.Rect) {
 		lv, live := h.host.PlaybackLevels()
 		h.rowBars.step(p.Now(), lv, live)
 		drawBars(p, r, &h.rowBars, 4, color, 2.5)
 		if live || h.rowBars.group(0, pluginapi.SpectrumBands) > 0.01 {
-			p.AnimationFrame()
+			p.RepaintNext()
 		}
 	})
 }
 
-func (h *Home) cardWidth(c *ui.Context) (int, float32) {
+func (h *Home) cardWidth() (int, float32) {
+	c := ui.Current()
 	const gap = 20
-	w, _ := c.Size()
-	cols := h.columns(c, 168)
+
+	w := c.Size().Get().Width
+	cols := h.columns(168)
 	inner := w - sidebarWidth - 2*pagePad
 	return cols, (inner - gap*float32(cols-1)) / float32(cols)
 }
@@ -125,7 +136,7 @@ func (st *barState) group(from, to int) float32 {
 	return s / float32(to-from)
 }
 
-func drawBars(p *ui.Painter, r ui.Rect, st *barState, n int, color ui.Color, minH float32) {
+func drawBars(p *ui.Painter, r ui.Rect, st *barState, n int, color style.Color, minH float32) {
 	gap := r.W / float32(n) * 0.38
 	w := (r.W - gap*float32(n-1)) / float32(n)
 	per := pluginapi.SpectrumBands / n
@@ -140,8 +151,8 @@ func drawBars(p *ui.Painter, r ui.Rect, st *barState, n int, color ui.Color, min
 }
 
 func (h *Home) resetPageLayout() {
-	h.trackList, h.platformCardList = ui.ListState{}, ui.ListState{}
-	h.platformHeroSince = time.Time{}
-	h.underTop, h.underBottom = false, false
+
+	h.trackScroll, h.cardScroll = ui.NewScrollState(), ui.NewScrollState()
+	h.setEdges(false, false)
 	h.laidOutRoute = h.route
 }

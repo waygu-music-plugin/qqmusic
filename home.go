@@ -5,12 +5,12 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"sync"
-	"time"
 
 	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 	"github.com/waygu-music-plugin/sdk/pluginapi/paging"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -57,19 +57,37 @@ type searchPage struct {
 }
 
 type Home struct {
-	state *State
-	scope context.Context
-	host  Host
+	playlistDialogStatus *ui.Signal[playlistDialogStatus]
+	loginOpen            *ui.Signal[bool]
+	loginUpdate          *ui.Signal[uint64]
+	comments             commentState
+	commentsGeneration   uint64
+	tabCount             rollState
+	quiet                quietState
+
+	navigation         *ui.Signal[navigationView]
+	pageUpdate         *ui.Signal[uint64]
+	homeUpdate         *ui.Signal[uint64]
+	shelfUpdate        *ui.Signal[uint64]
+	accountUpdate      *ui.Signal[uint64]
+	suggestionUpdate   *ui.Signal[uint64]
+	searchInput        ui.Element
+	nowPlayingViewOpen *ui.Signal[bool]
+	edgeRevision       *ui.Signal[uint64]
+	favoriteView       *ui.Signal[uint64]
+	state              *State
+	scope              context.Context
+	host               Host
 
 	route   Route
 	history []Route
 	forward []Route
 
-	laidOutRoute                Route
-	trackList, platformCardList ui.ListState
-	platformHeroSince           time.Time
-	underTop, underBottom       bool
-	rowBars                     barState
+	laidOutRoute            Route
+	trackScroll, cardScroll *ui.ScrollState
+
+	underTop, underBottom bool
+	rowBars               barState
 	playbackView
 
 	preferences     *platformPreferences
@@ -86,7 +104,7 @@ type Home struct {
 	charts                    []pluginapi.Playlist
 	rec                       []pluginapi.Playlist
 	shelves                   []backend.SongShelf
-	shelfLoading              bool
+	shelfLoading              *ui.Signal[bool]
 	shelfPagers               map[string]*songShelfPager
 
 	mu                  sync.Mutex
@@ -103,6 +121,7 @@ type Home struct {
 	likedAlbumsMore     bool
 	likedAlbumsBusy     bool
 	fmStarting          bool
+	fmStatus            *ui.Signal[bool]
 	artistTab           int
 	purchasedSongs      []pluginapi.Track
 	purchasedAlbums     []pluginapi.Playlist
@@ -112,39 +131,48 @@ type Home struct {
 	search              searchPage
 	searchKind          int
 	login               loginState
-	accountOpen         bool
-	nameOpen            bool
+	accountOpen         *ui.Signal[bool]
+	nameOpen            *ui.Signal[bool]
 	name                string
 	editing             *pluginapi.Playlist
 	pending             []pluginapi.Track
 	nameErr             string
-	removeOpen          bool
+	removeOpen          *ui.Signal[bool]
 	removeBusy          bool
 	removeSaved         bool
 	removeErr           string
 	removing            *pluginapi.Playlist
 	query               string
-	searchBox           ui.Handle
-	suggest             suggestState
-	navScroll           ui.ScrollState
-	savedIDs            map[int64]bool
-	mineOpen            bool
-	savedOpen           bool
-	lists               map[Route]*ui.ListState
-	purchasedTab        int
-	purchasedLoaded     bool
-	purchasedLoading    bool
-	purchasedErr        error
+
+	suggest          suggestState
+	navScroll        *ui.ScrollState
+	savedIDs         map[int64]bool
+	mineOpen         *ui.Signal[bool]
+	savedOpen        *ui.Signal[bool]
+	lists            map[Route]*ui.ScrollState
+	purchasedTab     int
+	purchasedLoaded  bool
+	purchasedLoading bool
+	purchasedErr     error
 }
 
 func NewHome(state *State, host Host) *Home {
+
 	h := &Home{
 		state: state, scope: context.Background(), host: host, route: Route{Page: PageHome},
 		homeLoading: true,
 		playlists:   map[int64]*playlistPage{}, albums: map[int64]*albumPage{},
-		artists: map[int64]*artistPage{}, users: map[int64]*userPage{}, lists: map[Route]*ui.ListState{},
-		savedIDs: map[int64]bool{}, mineOpen: true, savedOpen: true,
+		artists: map[int64]*artistPage{}, users: map[int64]*userPage{}, lists: map[Route]*ui.ScrollState{},
+		savedIDs: map[int64]bool{}, mineOpen: ui.NewSignal(true), savedOpen: ui.NewSignal(true), accountOpen: ui.NewSignal(false),
 	}
+	h.navigation = ui.NewSignal(navigationView{route: h.route})
+	h.pageUpdate, h.accountUpdate, h.suggestionUpdate = ui.NewSignal(uint64(0)), ui.NewSignal(uint64(0)), ui.NewSignal(uint64(0))
+	h.homeUpdate, h.shelfUpdate = ui.NewSignal(uint64(0)), ui.NewSignal(uint64(0))
+	h.shelfLoading = ui.NewSignal(false)
+	h.navScroll = ui.NewScrollState()
+	h.loginOpen, h.loginUpdate = ui.NewSignal(false), ui.NewSignal(uint64(0))
+	h.nameOpen, h.removeOpen = ui.NewSignal(false), ui.NewSignal(false)
+	h.playlistDialogStatus = ui.NewSignal(playlistDialogStatus{})
 	return h
 }
 
@@ -166,10 +194,10 @@ func (h *Home) ensureBoot() {
 	go h.boot(h.scope)
 }
 
-func (h *Home) listState() *ui.ListState {
+func (h *Home) listState() *ui.ScrollState {
 	st := h.lists[h.route]
 	if st == nil {
-		st = &ui.ListState{}
+		st = ui.NewScrollState()
 		h.lists[h.route] = st
 	}
 	return st
@@ -201,9 +229,12 @@ func (h *Home) boot(ctx context.Context) {
 }
 
 func (h *Home) signedIn(prof *backend.Profile) {
+	defer h.refreshAccount()
+	defer h.refreshPage()
 	h.state.SetProfile(prof)
 	h.state.SetPlaylists(nil)
 	h.state.SetLikedIDs(nil)
+	h.favoriteChanged()
 	h.mu.Lock()
 	h.playlists = map[int64]*playlistPage{}
 	h.savedIDs = map[int64]bool{}
@@ -213,10 +244,10 @@ func (h *Home) signedIn(prof *backend.Profile) {
 	h.liked, h.likedLoaded, h.likedLoading, h.likedErr = nil, false, false, ""
 	h.likedAlbums, h.likedAlbumsLoaded = nil, false
 	h.likedAlbumsMore, h.likedAlbumsBusy = false, false
-	h.fmStarting = false
+	h.setFMStarting(false)
 	h.shelves = nil
 	h.shelfPagers = nil
-	h.shelfLoading = false
+	h.shelfLoading.Set(false)
 	h.purchasedSongs, h.purchasedAlbums = nil, nil
 	h.purchasedSongsMore, h.purchasedAlbumsMore, h.purchasedMoreBusy = false, false, false
 	h.purchasedLoaded, h.purchasedLoading, h.purchasedErr = false, false, nil
@@ -226,13 +257,13 @@ func (h *Home) signedIn(prof *backend.Profile) {
 	if prof != nil {
 		h.loadLibrary(prof.UserID)
 	}
-	h.host.Invalidate()
 }
 
 func (h *Home) loadHome() {
 	ctx := h.scope
 	h.homeLoading = true
 	h.homeErr = nil
+	h.refreshHome()
 	go func() {
 		featured, err1 := backend.FeaturedPlaylists(ctx, 30)
 		charts, err2 := backend.Charts(ctx)
@@ -247,7 +278,8 @@ func (h *Home) loadHome() {
 			h.homeLoading = false
 			if err1 != nil && err2 != nil {
 				h.homeErr = err1
-				h.host.Invalidate()
+				h.refreshHome()
+				h.refreshPage()
 				return
 			}
 			h.featured = playlists(featured)
@@ -256,7 +288,8 @@ func (h *Home) loadHome() {
 			h.rec = playlists(rec)
 			h.shelves = shelves
 			h.shelfPagers = nil
-			h.host.Invalidate()
+			h.refreshHome()
+			h.refreshPage()
 		})
 	}()
 }
@@ -281,7 +314,8 @@ func (h *Home) loadLibrary(uid int64) {
 				h.mu.Unlock()
 			}
 			h.likedAlbums, h.likedAlbumsLoaded = albumCards(albums), true
-			h.host.Invalidate()
+			h.refreshAccount()
+			h.refreshPage()
 		})
 	}()
 	h.likedLoading = true
@@ -296,7 +330,8 @@ func (h *Home) loadLibrary(uid int64) {
 				h.likedErr = ""
 			}
 			h.state.SetLikedIDs(trackIDs(list))
-			h.host.Invalidate()
+			h.favoriteChanged()
+			h.refreshPage()
 		})
 	}()
 }
@@ -320,6 +355,7 @@ func (h *Home) Open(r Route) {
 	h.forward = nil
 	h.route = r
 	h.ensure(r)
+	h.navigation.Set(navigationView{h.route, h.CanBack(), h.CanForward()})
 }
 func (h *Home) ResetNavigation(r Route) {
 	if r.Page == "" || r.Page == "library" {
@@ -329,6 +365,7 @@ func (h *Home) ResetNavigation(r Route) {
 	h.route = r
 	h.resetPageLayout()
 	h.ensure(r)
+	h.navigation.Set(navigationView{h.route, h.CanBack(), h.CanForward()})
 }
 func (h *Home) Back() {
 	if len(h.history) == 0 {
@@ -340,6 +377,7 @@ func (h *Home) Back() {
 	h.forward = append(h.forward, h.route)
 	h.route = r
 	h.ensure(r)
+	h.navigation.Set(navigationView{h.route, h.CanBack(), h.CanForward()})
 }
 func (h *Home) Forward() {
 	if len(h.forward) == 0 {
@@ -351,6 +389,7 @@ func (h *Home) Forward() {
 	h.history = append(h.history, h.route)
 	h.route = r
 	h.ensure(r)
+	h.navigation.Set(navigationView{h.route, h.CanBack(), h.CanForward()})
 }
 func (h *Home) activate(ctx context.Context) {
 	h.scope = ctx
@@ -364,8 +403,11 @@ func (h *Home) activate(ctx context.Context) {
 
 func (h *Home) CloseTransient() {
 	h.cancelLogin()
-	h.accountOpen = false
-	h.nameOpen, h.removeOpen, h.removeBusy = false, false, false
+	h.accountOpen.Set(false)
+	h.nameOpen.Set(false)
+	h.removeOpen.Set(false)
+	h.removeBusy = false
+	h.refreshPlaylistDialog()
 	h.dismissSuggestions()
 	h.closePlaybackView()
 
@@ -376,7 +418,8 @@ func (h *Home) CloseTransient() {
 	}
 	h.reloadLibrary = h.reloadLibrary || h.libraryLoading || h.likedLoading
 	h.libraryLoading, h.likedLoading, h.likedAlbumsBusy = false, false, false
-	h.shelfLoading, h.fmStarting = false, false
+	h.shelfLoading.Set(false)
+	h.setFMStarting(false)
 	h.purchasedLoading, h.purchasedMoreBusy = false, false
 
 	h.mu.Lock()
@@ -443,7 +486,7 @@ func (h *Home) loadPlaylist(id int64) {
 			} else {
 				p.loading, p.pl = false, playlist(*pl)
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -473,7 +516,7 @@ func (h *Home) loadAlbum(id int64) {
 				p.al, p.tracks, p.loading = *al, tracks(al.Songs), false
 				p.liked, p.likeKnown = liked, likeErr == nil
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -508,7 +551,7 @@ func (h *Home) loadArtist(id int64) {
 			} else {
 				p.ar, p.tracks, p.albums, p.latest, p.loading = *ar, tracks(ar.Songs), albums, latest, false
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -533,7 +576,8 @@ func (h *Home) loadLiked() {
 				h.likedErr = ""
 			}
 			h.state.SetLikedIDs(trackIDs(list))
-			h.host.Invalidate()
+			h.favoriteChanged()
+			h.refreshPage()
 		})
 	}()
 }
@@ -555,7 +599,7 @@ func (h *Home) loadLikedAlbums() {
 			h.mu.Lock()
 			h.likedAlbums, h.likedAlbumsLoaded, h.likedAlbumsMore = list, true, more
 			h.mu.Unlock()
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -567,7 +611,7 @@ func (h *Home) moreLikedAlbums() {
 		return
 	}
 	h.likedAlbumsBusy = true
-	h.host.Invalidate()
+	h.refreshPage()
 	offset := len(h.likedAlbums)
 	go func() {
 		albums, more, err := backend.LikedAlbums(ctx, 60, offset)
@@ -577,7 +621,7 @@ func (h *Home) moreLikedAlbums() {
 				h.likedAlbums = append(h.likedAlbums, albumCards(albums)...)
 				h.likedAlbumsMore = more
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -610,7 +654,7 @@ func (h *Home) loadUser(id int64) {
 			if err == nil {
 				h.loadMembership(p)
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 	go func() {
@@ -628,7 +672,7 @@ func (h *Home) loadUser(id int64) {
 				p.playlists = cards
 			}
 			h.mu.Unlock()
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -651,7 +695,7 @@ func (h *Home) loadMembership(p *userPage) {
 				p.membership = level
 			}
 			h.mu.Unlock()
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -675,7 +719,7 @@ func (h *Home) loadPurchased() {
 				h.purchasedAlbums = albumCards(albums)
 				h.purchasedSongsMore, h.purchasedAlbumsMore = moreSongs, moreAlbums
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -687,7 +731,7 @@ func (h *Home) morePurchased(albums bool) {
 		return
 	}
 	h.purchasedMoreBusy = true
-	h.host.Invalidate()
+	h.refreshPage()
 	go func() {
 		var songs []backend.Track
 		var cards []pluginapi.Playlist
@@ -704,7 +748,7 @@ func (h *Home) morePurchased(albums bool) {
 			h.purchasedMoreBusy = false
 			if err != nil {
 				h.host.Toast("加载失败，请稍后再试")
-				h.host.Invalidate()
+				h.refreshPage()
 				return
 			}
 			if albums {
@@ -714,7 +758,7 @@ func (h *Home) morePurchased(albums bool) {
 				h.purchasedSongs = append(h.purchasedSongs, tracks(songs)...)
 				h.purchasedSongsMore = more
 			}
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -834,63 +878,83 @@ func (h *Home) playPlaylist(id int64) {
 
 func (h *Home) navigate(route Route) {
 	h.Open(route)
-	h.nowPlaying = false
-	h.host.Invalidate()
+	h.setNowPlaying(false)
+	h.refreshPage()
 }
 
-func (h *Home) content(c *ui.Context) {
-	if h.laidOutRoute != h.route {
-		h.resetPageLayout()
-	}
+func (h *Home) content() {
 	h.ensureBoot()
-	switch h.route.Page {
-	case PageHome:
-		h.homePage(c)
-	case PageDaily:
-		h.dailyPage(c)
-	case PageFM:
-		h.fmPage(c)
-	case PageCharts:
-		h.chartsPage(c)
-	case PagePlaylist:
-		h.playlistPage(c)
-	case PageAlbum:
-		h.albumPage(c)
-	case PageArtist:
-		h.artistPage(c)
-	case PageSearch:
-		h.searchPage(c)
-	case PagePurchased:
-		h.purchasedPage(c)
-	case PageLiked:
-		h.likedPage(c)
-	case PageLikedAlbums:
-		h.likedPage(c)
-	case PageUser:
-		h.userPage(c)
-	}
-	h.loginDialog(c)
-	h.playlistDialog(c)
-	h.removeDialog(c)
+	ui.DynamicOn(func() Route { return h.navigation.Get().route }, func(route Route) {
+		if h.laidOutRoute != route {
+			h.resetPageLayout()
+		}
+		if route.Page == PageHome {
+			h.homePage()
+			return
+		}
+		ui.Dynamic(func() {
+			h.pageUpdate.Get()
+			h.renderPage(route)
+		})
+	})
+	h.loginDialog()
+	h.playlistDialog()
+	h.removeDialog()
 }
 
-func (h *Home) sidebar(c *ui.Context) {
+func (h *Home) renderPage(route Route) {
+	switch route.Page {
+	case PageDaily:
+		h.dailyPage()
+	case PageFM:
+		h.fmPage()
+	case PageCharts:
+		h.chartsPage()
+	case PagePlaylist:
+		h.playlistPage()
+	case PageAlbum:
+		h.albumPage()
+	case PageArtist:
+		h.artistPage()
+	case PageSearch:
+		h.searchPage()
+	case PagePurchased:
+		h.purchasedPage()
+	case PageLiked:
+		h.likedPage()
+	case PageLikedAlbums:
+		h.likedPage()
+	case PageUser:
+		h.userPage()
+	}
+}
+
+func (h *Home) sidebar() {
 	if h == nil || h.host == nil {
 		return
 	}
 	h.ensureBoot()
-	h.searchField(c)
-	ui.Scroll(c.Key("qq-nav")).TrackScroll(&h.navScroll).Grow(1).Margin(0, -6).Padding(0, 6).Gap(4).Children(func() {
-		h.navItem(c, iconHome, "为你推荐", Route{Page: PageHome})
-		h.navItem(c, iconDaily, "每日推荐", Route{Page: PageDaily})
-		h.navItem(c, iconRadio, "电台", Route{Page: PageFM})
-		h.navItem(c, iconCharts, "排行榜", Route{Page: PageCharts})
-		h.navItem(c, iconPurchased, "已购音乐", Route{Page: PagePurchased})
-		if h.query != "" {
-			h.navItem(c, iconSearch, "搜索结果", Route{Page: PageSearch, Query: h.query})
-		}
-		h.sidebarPlaylists(c)
+	h.searchField()
+	ui.ScrollView().Key("qq-nav").TrackScroll(h.navScroll).Style(s.Grow(1), s.Margin(0, -6), s.Padding(0, 6), s.Gap(4)).Children(func() {
+		h.navItem(iconHome, "为你推荐", Route{Page: PageHome})
+		h.navItem(iconDaily, "每日推荐", Route{Page: PageDaily})
+		h.navItem(iconRadio, "电台", Route{Page: PageFM})
+		h.navItem(iconCharts, "排行榜", Route{Page: PageCharts})
+		h.navItem(iconPurchased, "已购音乐", Route{Page: PagePurchased})
+		ui.DynamicOn(h.navigation.Get, func(nav navigationView) {
+			if nav.route.Page == PageSearch {
+				h.navItem(iconSearch, "搜索结果", nav.route)
+			}
+		})
+		ui.Dynamic(func() { h.accountUpdate.Get(); h.sidebarPlaylists() })
 	})
+	ui.Dynamic(func() {
+		h.accountUpdate.Get()
+		h.sidebarAccount()
+	})
+}
+
+func (h *Home) sidebarAccount() {
 	profile := h.state.Profile()
 	name, status, avatar := "登录 QQ 音乐", "未登录", ""
 	if profile != nil {
@@ -911,12 +975,12 @@ func (h *Home) sidebar(c *ui.Context) {
 			}},
 		}
 	}
-	h.accountRow(c, avatar, name, status, actions)
+	h.accountRow(avatar, name, status, actions)
 }
 
 // sidebarPlaylists splits the account's lists into the ones it made and the
 // ones it saved, each under a heading that folds away.
-func (h *Home) sidebarPlaylists(c *ui.Context) {
+func (h *Home) sidebarPlaylists() {
 	h.mu.Lock()
 	saved := h.savedIDs
 	h.mu.Unlock()
@@ -932,77 +996,139 @@ func (h *Home) sidebarPlaylists(c *ui.Context) {
 	if h.state.Profile() != nil {
 		create = h.openNewPlaylist
 	}
-	h.sidebarGroup(c, "我的歌单", &h.mineOpen, create)
-	if h.mineOpen {
-		h.sidebarLiked(c)
+	h.sidebarGroup("我的歌单", h.mineOpen, create)
+	ui.Show(h.mineOpen, func() {
+		h.sidebarLiked()
 		for _, pl := range mine {
 			pl := pl
 			r := Route{Page: PagePlaylist, ID: pl.ID}
-			h.playlistItem(c, "qq-playlist-"+strconvID(pl.ID), pl, h.route == r, func(m *ui.Menu) { h.playlistMenu(m, pl) }, func() { h.Open(r) })
+			h.playlistItem("qq-playlist-"+strconvID(pl.ID), pl, func() bool { return h.navigation.Get().route == r }, func(m *ui.Menu) { h.playlistMenu(m, pl) }, func() { h.Open(r) })
 		}
-	}
+	})
 	if len(fav) > 0 {
-		h.sidebarGroup(c, "收藏的歌单", &h.savedOpen, nil)
-		if h.savedOpen {
+		h.sidebarGroup("收藏的歌单", h.savedOpen, nil)
+		ui.Show(h.savedOpen, func() {
 			for _, pl := range fav {
 				pl := pl
 				r := Route{Page: PagePlaylist, ID: pl.ID}
-				h.playlistItem(c, "qq-saved-"+strconvID(pl.ID), pl, h.route == r, func(m *ui.Menu) {
-					if m.Item("取消收藏…").Chosen() {
+				h.playlistItem("qq-saved-"+strconvID(pl.ID), pl, func() bool { return h.navigation.Get().route == r }, func(m *ui.Menu) {
+					m.Item("取消收藏…").OnClick(func() {
 						h.unfavoritePlaylist(pl)
-					}
+					})
 				}, func() { h.Open(r) })
 			}
-		}
+		})
 	}
 }
 
 // sidebarLiked is the heart's own list, first of the ones the account made.
-func (h *Home) sidebarLiked(c *ui.Context) {
-	t := c.Theme()
-	b := ui.ButtonBase(c.Key("qq-liked")).Height(34).PaddingX(8).Gap(10).Radius(8).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label("我喜欢")
-	selected := h.route.Page == PageLiked || h.route.Page == PageLikedAlbums
-	if selected {
-		b.Background(t.Text.Alpha(0.08))
-	} else if b.Hovered() {
-		b.Background(t.Text.Alpha(0.04))
-	}
+func (h *Home) sidebarLiked() {
+	b := ui.ButtonBase().Key("qq-liked").Style(s.Height(34), s.Padding(0, 8, 0, 8), s.Gap(10), s.Radius(8), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label("我喜欢")
+	hover := ui.NewSignal(false)
+	b.OnHover(hover.Set).Style(s.Background(func() s.Color {
+		route := h.navigation.Get().route
+		if route.Page == PageLiked || route.Page == PageLikedAlbums {
+			return s.Palette.Text.Alpha(.08)
+		}
+		if hover.Get() {
+			return s.Palette.Text.Alpha(.04)
+		}
+		return s.Transparent
+	}))
 	b.Children(func() {
-		ui.Box(c).Size(22, 22).Radius(5).Background(ui.Hex("#e5484d").Alpha(0.16)).Center().Children(func() {
-			ui.Icon(c, iconHeartFill).Size(12, 12).TextColor(ui.Hex("#e5484d"))
+
+		ui.Box().Style(s.Width(22), s.Height(22), s.Radius(5), s.Background(s.Hex("#e5484d").Alpha(0.16)), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Icon(iconHeartFill).Style(s.Width(12), s.Height(12), s.TextColor(s.Hex("#e5484d")))
 		})
-		ui.Text(c, "我喜欢").FontSize(13).SingleLine()
+		ui.Text("我喜欢").Style(s.FontSize(13), s.SingleLine(true))
 	})
-	if b.Clicked() {
+	b.OnClick(func() {
 		h.Open(Route{Page: PageLiked})
-	}
+	})
 }
 
-func (h *Home) sidebarGroup(c *ui.Context, label string, open *bool, create func()) {
-	t := c.Theme()
-	ui.Row(c).Height(30).PaddingX(8).AlignItems(ui.Center).Gap(6).Children(func() {
-		b := ui.ButtonBase(c.Key("qq-group-" + label)).Grow(1).Height(24).Gap(6).AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(label)
+func (h *Home) sidebarGroup(label string, open *ui.Signal[bool], create func()) {
+	ui.Row().Style(s.Height(30), s.Padding(0, 8, 0, 8), s.Align(s.Center), s.Gap(6)).Children(func() {
+		b := ui.ButtonBase().Key("qq-group-"+label).Style(s.Grow(1), s.Height(24), s.Gap(6), s.Align(s.Center), s.Justify(s.Start)).FocusRing(false).Label(label)
 		b.Children(func() {
-			icon := iconDown
-			if !*open {
-				icon = iconForward
-			}
-			ui.Icon(c, icon).Size(11, 11).TextColor(t.TextMuted)
-			ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(t.TextMuted)
+			ui.DynamicOn(open.Get, func(expanded bool) {
+				icon := iconForward
+				if expanded {
+					icon = iconDown
+				}
+				ui.Icon(icon).Style(s.Width(11), s.Height(11), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Text(label).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(s.Palette.TextMuted))
 		})
-		if b.Clicked() {
-			*open = !*open
-		}
+
+		b.OnClick(func() {
+			open.Set(!open.Get())
+		})
+
 		if create != nil {
-			plus := ui.ButtonBase(c.Key("qq-group-add-"+label)).Size(22, 22).Radius(6).Center().Label("新建歌单")
-			plus.Children(func() { ui.Icon(c, iconPlus).Size(13, 13).TextColor(t.TextMuted) })
-			if plus.Clicked() {
+			plus := ui.ButtonBase().Key("qq-group-add-"+label).Style(s.Width(22), s.Height(22), s.Radius(6), s.Align(s.Center), s.Justify(s.Center)).Label("新建歌单")
+			plus.Children(func() { ui.Icon(iconPlus).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted)) })
+			plus.OnClick(func() {
 				create()
-			}
+			})
 		}
 	})
 }
 
 func strconvID(id int64) string {
 	return strconv.FormatInt(id, 10)
+}
+
+func (h *Home) nowPlayingSignal() *ui.Signal[bool] {
+	if h.nowPlayingViewOpen == nil {
+		h.nowPlayingViewOpen = ui.NewSignal(h.nowPlaying)
+	}
+	return h.nowPlayingViewOpen
+}
+
+func (h *Home) setNowPlaying(open bool) {
+	h.nowPlaying = open
+	h.nowPlayingSignal().Set(open)
+}
+func (h *Home) edgeSignal() *ui.Signal[uint64] {
+	if h.edgeRevision == nil {
+		h.edgeRevision = ui.NewSignal(uint64(0))
+	}
+	return h.edgeRevision
+}
+
+func (h *Home) setEdges(top, bottom bool) {
+	if h.underTop == top && h.underBottom == bottom {
+		return
+	}
+	h.underTop, h.underBottom = top, bottom
+	revision := h.edgeSignal()
+	revision.Set(revision.Peek() + 1)
+}
+
+type navigationView struct {
+	route         Route
+	back, forward bool
+}
+
+func (h *Home) refreshHome() {
+	h.homeUpdate.Update(func(v uint64) uint64 { return v + 1 })
+}
+
+func (h *Home) refreshShelves() {
+	h.shelfUpdate.Update(func(v uint64) uint64 { return v + 1 })
+}
+
+func (h *Home) refreshPage() {
+	signal := h.pageUpdate
+	if signal != nil {
+		signal.Set(signal.Peek() + 1)
+	}
+}
+
+func (h *Home) refreshAccount() {
+	signal := h.accountUpdate
+	if signal != nil {
+		signal.Set(signal.Peek() + 1)
+	}
 }

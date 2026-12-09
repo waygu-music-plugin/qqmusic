@@ -1,11 +1,11 @@
 package qqmusic
 
 import (
-	"time"
-
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/glass"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/waygu-music-plugin/sdk/desktop"
 
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 	"github.com/waygu-music-plugin/sdk/pluginapi/eq"
@@ -15,34 +15,25 @@ type playbackView struct {
 	fullscreen                    playbackFullscreen
 	pal                           palette
 	settings                      pluginapi.Presentation
-	volume                        float64
-	volumeOpen                    bool
+	stagePreferences              *ui.Signal[pluginapi.Presentation]
+	volumeView                    *ui.Signal[float64]
+	volumeOpen                    *ui.Signal[bool]
 	mutedFrom                     float64
 	barScrub                      scrubState
 	npScrub                       scrubState
 	nowPlaying                    bool
 	npOpen                        bool
-	npChangedAt                   time.Time
 	npPane                        int
+	npPaneView                    *ui.Signal[int]
 	npPaneTop                     float32
-	lyricScroll                   ui.ScrollState
-	lyricGlide                    lyricGlide
-	lyricAt                       int
-	lyricTrack                    int64
-	queueList                     ui.ListState
 	queueAt                       int
 	backdropCache                 backdropCache
-	npArt                         pluginapi.DecodedArtwork
 	npCoverState                  coverState
 	wallState                     wallState
-	castOpen                      bool
-	eqOpen                        bool
+	castOpen                      *ui.Signal[bool]
+	eqOpen                        *ui.Signal[bool]
 	eqUI                          eqUIState
 	eqSettings                    eq.Settings
-	comments                      commentState
-	commentsGeneration            uint64
-	quiet                         quietState
-	tabCount                      rollState
 	desktopLyrics                 pluginapi.DesktopLyricsState
 	desktopLyricsTrackID          int64
 	desktopLyricsShownAt          int
@@ -55,134 +46,146 @@ func (h *Home) closePlaybackView() {
 	if h.npOpen {
 		h.host.SetMainWindowButtonsTheme(mygo.ThemeSystem)
 	}
-	h.npOpen, h.volumeOpen, h.castOpen, h.eqOpen = false, false, false, false
-	h.nowPlaying = false
-	h.comments = commentState{}
-	h.commentsGeneration++
-	h.eqUI.saveOpen, h.eqUI.deleteOpen, h.eqUI.autoeqOpen = false, false, false
-	h.eqUI.autoeqLoading, h.eqUI.autoeqBusy = false, ""
+	h.npOpen = false
+	if h.castOpen != nil {
+		h.castOpen.Set(false)
+	}
+	if h.volumeOpen != nil {
+		h.volumeOpen.Set(false)
+	}
+	h.setNowPlaying(false)
+	h.resetEqualizerView()
 }
 
-func (h *Home) mainWindow(c *ui.Context) {
+func (h *Home) mainWindow() {
+	h.ensureBoot()
+	c := ui.Current()
 	pl := h.host.Playback()
 	if pl == nil {
 		return
 	}
 	h.settings = h.host.Presentation()
-	h.volume = h.host.Volume()
+	volume := h.volumeSignal()
+	ui.Watch(h.host.Volume, func(value, _ float64) { volume.Set(value) })
 	if h.host.EqualizerAvailable() {
 		h.eqSettings = h.host.EqualizerSettings()
 	}
 
-	theme := *c.Theme()
-	h.pal = paletteFor(&theme)
-	p := h.pal
-	theme.Accent, theme.AccentText, theme.Selection = p.accent, p.onAccent, p.accent.Alpha(0.3)
-	c.SetTheme(&theme)
-	h.shortcuts(c, pl)
+	accentTheme := func(base *ui.Theme) *ui.Theme {
+		t := *base
+		p := paletteFor(base)
+		t.Accent, t.AccentText, t.Selection = p.accent, p.onAccent, p.accent.Alpha(.3)
+		return &t
+	}
+	c.SetThemes(accentTheme(ui.LightTheme()), accentTheme(ui.DarkTheme()))
+	h.shortcuts(pl)
 
-	if c.Vibrancy() {
-		c.Root().Background(ui.Transparent)
+	if ui.Untrack(func() bool { return c.Vibrancy().Get() }) {
+		c.Root().Style(style.Background(style.Transparent))
 	}
-	root := ui.Box(c).Fill()
-	if !c.Focused(h.searchBox) {
-		root.OnShortcut(0, ui.KeySpace, pl.TogglePlay)
-		c.OnShortcut(0, ui.KeySpace, pl.TogglePlay)
-	}
-	open, settled := h.npState(c)
-	root.Children(func() {
-		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-			if open && settled {
-				return
-			}
-			side := ui.Column(c).Width(sidebarWidth)
-			if !c.Vibrancy() {
-				side.Background(p.sidebar)
-			}
-			side.Children(func() {
-				top := float32(14)
-				if c.TitleBar().Left > 0 {
-					top = topBar(c) + 4
-				}
-				ui.Column(c).Fill().Padding(top, 14, 14, 14).DragWindow().Children(func() {
-					h.sidebar(c)
+	ui.Shortcut(0, ui.KeySpace, func() {
+		if !h.searchInput.Focused() {
+			pl.TogglePlay()
+		}
+	})
+	shown, library := h.playingScene(pl)
+	ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		ui.Show(library.Get, func() {
+			ui.DynamicOn(c.Theme, func(theme *ui.Theme) {
+				p := paletteFor(theme)
+				h.pal = p
+				ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Stretch)).Children(func() {
+					ui.Column().Style(style.Width(sidebarWidth), style.Background(func() style.Color {
+						if c.Vibrancy().Get() {
+							return style.Transparent
+						}
+						return p.sidebar
+					})).Children(func() {
+						ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill),
+							style.Dynamic(func() style.Attr {
+								top := float32(14)
+								if c.TitleBar().Get().Left > 0 {
+									top = topBar() + 4
+								}
+								return style.Padding(top, 14, 14, 14)
+							})).DragWindow().Children(h.sidebar)
+					})
+					ui.Box().Key("main").Style(style.Grow(1), style.Background(p.bg), style.BorderColor(p.hairline), style.BorderWidth(0, 0, 0, 1)).
+						Children(func() {
+							h.content()
+							h.pageTop()
+							h.playerBar()
+						})
 				})
 			})
-			ui.Box(c.Key("main")).Grow(1).Background(p.bg).BorderWidth(0, 0, 0, 1).BorderColor(p.hairline).Children(func() {
-				h.content(c)
-				h.pageTop(c)
-				h.playerBar(c)
-			})
 		})
-		h.nowPlayingLayer(c, open, settled)
+		h.nowPlayingLayer(shown)
 	})
-	if message := h.host.TakeToast(); message != "" {
-		c.Toast(message)
-	}
+	desktop.ShowHostToasts(h.host)
 }
 
-func (h *Home) shortcuts(c *ui.Context, pl pluginapi.PlaybackControls) {
+func (h *Home) shortcuts(pl pluginapi.PlaybackControls) {
 	back := func() {
 		if h.nowPlaying {
-			h.nowPlaying = false
+			h.setNowPlaying(false)
 			return
 		}
 		h.Back()
-		h.host.Invalidate()
 	}
-	forward := func() {
-		h.Forward()
-		h.host.Invalidate()
-	}
-	c.OnShortcut(0, ui.KeyBack, back)
-	c.OnShortcut(0, ui.KeyForward, forward)
-	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, back)
-	c.OnShortcut(ui.Cmd, ui.KeyBracketRight, forward)
-	c.OnShortcut(ui.Cmd, ui.KeyF, func() {
-		h.nowPlaying = false
-		h.searchBox.Focus(c)
+	ui.Shortcut(0, ui.KeyBack, back)
+	ui.Shortcut(0, ui.KeyForward, h.Forward)
+	ui.Shortcut(ui.Cmd, ui.KeyBracketLeft, back)
+	ui.Shortcut(ui.Cmd, ui.KeyBracketRight, h.Forward)
+	ui.Shortcut(ui.Cmd, ui.KeyF, func() {
+		h.setNowPlaying(false)
+		ui.Current().After(0, func() { h.searchInput.Focus() })
 	})
-	if h.nowPlaying {
-		c.OnShortcut(0, ui.KeyEscape, func() {
+	ui.Show(h.nowPlayingSignal(), func() {
+		ui.Shortcut(0, ui.KeyEscape, func() {
 			if !h.fullscreen.escape() {
-				h.nowPlaying = false
+				h.setNowPlaying(false)
 			}
 		})
-		if pl.Current() != nil {
-			for i, tab := range h.npTabs() {
-				c.OnShortcut(ui.Cmd, ui.Key1+ui.Key(i), func() { h.choosePane(tab.pane) })
+		ui.DynamicOn(func() bool { return pl.Current() != nil }, func(hasTrack bool) {
+			if hasTrack {
+				for i, tab := range h.npTabs() {
+					ui.Shortcut(ui.Cmd, ui.Key1+ui.Key(i), func() { h.choosePane(tab.pane) })
+				}
 			}
-		}
-	}
+		})
+	})
 }
 
-func (h *Home) pageTop(c *ui.Context) {
-	top, _ := h.insets(c)
+func (h *Home) pageTop() {
+	top, _ := h.insets()
 	p := h.pal
-	edge := ui.Box(c.Key("platform-top-edge")).Absolute().Top(0).Left(0).Right(0).Height(top).
+
+	edge := ui.Box().Key("platform-top-edge").Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Height(top)).
 		DragWindow().Material(glass.ScrollEdge{Hard: true, Background: p.bg})
-	edge.Opacity(edgeShown(edge, h.underTop))
-	if !h.CanBack() && !h.CanForward() {
-		return
-	}
-	ui.Row(c).Absolute().Top(0).Left(20).Height(topBar(c)).AlignItems(ui.Center).Children(func() {
-		back := iconButton(c.Key("platform-back"), iconBack, 18, p.muted, "返回").Disabled(!h.CanBack())
-		if !h.CanBack() {
-			back.Opacity(0.35)
-		}
-		if back.Clicked() {
-			h.Back()
-			h.host.Invalidate()
-		}
-		if h.CanForward() && iconButton(c.Key("platform-forward"), iconForward, 18, p.muted, "前进").Clicked() {
-			h.Forward()
-			h.host.Invalidate()
-		}
+
+	edge.Style(style.Opacity(edgeShown(func() bool { h.edgeSignal().Get(); return h.underTop }).Get))
+	ui.Show(func() bool {
+		nav := h.navigation.Get()
+		return nav.back || nav.forward
+	}, func() {
+		ui.Row().Style(style.Position(style.Absolute), style.Top(0), style.Left(20), style.Height(topBar()), style.Align(style.Center)).Children(func() {
+			iconButton(iconBack, 18, p.muted, "返回").Disabled(func() bool { return !h.navigation.Get().back }).
+				Style(style.Opacity(func() float32 {
+					if h.navigation.Get().back {
+						return 1
+					}
+					return 0.35
+				})).OnClick(h.Back)
+			ui.Show(func() bool { return h.navigation.Get().forward }, func() {
+				iconButton(iconForward, 18, p.muted, "前进").OnClick(h.Forward)
+			})
+		})
 	})
 }
 
 func (h *Home) savePresentation() {
 	s := h.settings
+	h.presentationState().Set(s)
 	h.host.SetLyricsPresentation(s.LyricsStage, s.StageStyle, s.StageSparks)
 }
 
@@ -193,24 +196,24 @@ func bitmap(art pluginapi.DecodedArtwork) *ui.Bitmap {
 	return art.Bitmap()
 }
 
-func (h *Home) songMenu(c *ui.Context, tr *pluginapi.Track, size float32, color ui.Color) ui.Element {
-	button := iconButton(c, iconMore, size, color, "更多")
+func (h *Home) songMenu(tr *pluginapi.Track, size float32, color style.Color) ui.Element {
+	button := iconButton(iconMore, size, color, "更多")
 	button.Menu(h.songItems(tr, 0))
 	return button
 }
 
 func (h *Home) songItems(tr *pluginapi.Track, _ int64) func(*ui.Menu) {
 	return func(m *ui.Menu) {
-		if m.Item("复制歌名").Chosen() {
+		m.Item("复制歌名").OnClick(func() {
 			h.host.CopyText(tr.Name)
-		}
-		if m.Item("复制歌名和歌手").Chosen() {
+		})
+		m.Item("复制歌名和歌手").OnClick(func() {
 			h.host.CopyText(tr.Name + " - " + tr.ArtistNames())
-		}
+		})
 		m.Separator()
-		if m.Item("复制链接").Chosen() {
+		m.Item("复制链接").OnClick(func() {
 			h.host.CopyText("")
-		}
+		})
 		linked := tr.Album.ID != 0
 		for _, artist := range tr.Artists {
 			linked = linked || artist.ID != 0
@@ -219,12 +222,18 @@ func (h *Home) songItems(tr *pluginapi.Track, _ int64) func(*ui.Menu) {
 			m.Separator()
 		}
 		for _, artist := range tr.Artists {
-			if artist.ID != 0 && m.Item("查看歌手："+artist.Name).Chosen() {
-				h.showRoute(Route{Page: "artist", Kind: "artist", ID: artist.ID})
+
+			if artist.ID != 0 {
+				m.Item("查看歌手：" + artist.Name).OnClick(func() {
+					h.showRoute(Route{Page: "artist", Kind: "artist", ID: artist.ID})
+				})
 			}
 		}
-		if tr.Album.ID != 0 && m.Item("查看专辑："+tr.Album.Name).Chosen() {
-			h.showRoute(Route{Page: "album", Kind: "album", ID: tr.Album.ID})
+
+		if tr.Album.ID != 0 {
+			m.Item("查看专辑：" + tr.Album.Name).OnClick(func() {
+				h.showRoute(Route{Page: "album", Kind: "album", ID: tr.Album.ID})
+			})
 		}
 	}
 }

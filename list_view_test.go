@@ -10,25 +10,26 @@ import (
 
 type listTestHost struct {
 	Host
-	ready bool
+	cover *ui.Signal[*ui.Bitmap]
 }
 
-func (h *listTestHost) Artwork(string, int) (*ui.Bitmap, bool) { return nil, h.ready }
-func (h *listTestHost) Player() PlayerPort                     { return nil }
+func (h *listTestHost) ArtworkView(string, int) func() *ui.Bitmap { return h.cover.Get }
+func (h *listTestHost) Player() PlayerPort                        { return nil }
+func (h *listTestHost) Playback() pluginapi.PlaybackControls      { return nil }
 
 // A detail page accepts song clicks once the hero that gates its content is ready.
 func TestQQHeroLoadingGatesSongClicks(t *testing.T) {
-	host := &listTestHost{}
+	host := &listTestHost{cover: ui.NewSignal[*ui.Bitmap](nil)}
 	home := NewHome(NewState(), host)
 	songs := staticTracks([]pluginapi.Track{{ID: 1, Name: "Sample song"}})
 	played := 0
 	view := TrackView{Cover: "sample-cover", OnPlay: func(int) { played++ }}
-	tt := ui.NewTester(func(c *ui.Context) { home.renderTracks(c, songs, view) }, 1200, 800)
+	tt := ui.NewTester(func() { home.renderTracks(songs, view) }, 1200, 800)
 	_ = tt.Click("Sample song")
 	if played != 0 {
 		t.Fatal("the user could start the song while the page was loading")
 	}
-	host.ready = true
+	host.cover.Set(&ui.Bitmap{})
 	tt.Frame()
 	if err := tt.Click("Sample song"); err != nil {
 		t.Fatal(err)
@@ -45,7 +46,7 @@ func TestQQTrackListRetriesFailedPage(t *testing.T) {
 	songs.Failed = func() bool { return true }
 	retries := 0
 	songs.Retry = func() { retries++ }
-	tt := ui.NewTester(func(c *ui.Context) { home.renderTracks(c, songs, TrackView{}) }, 1200, 800)
+	tt := ui.NewTester(func() { home.renderTracks(songs, TrackView{}) }, 1200, 800)
 	if err := tt.Click("重试"); err != nil {
 		t.Fatal(err)
 	}

@@ -1,269 +1,270 @@
 package qqmusic
 
 import (
-	"fmt"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
+	"github.com/waygu-music-plugin/sdk/pluginapi/paging"
 )
 
-func (h *Home) renderTracks(c *ui.Context, l *trackList, view TrackView) {
-	if l == nil || l.Len == nil || l.At == nil {
-		h.centered(c, "找不到这个列表", nil)
+func (h *Home) renderTracks(l *trackList, view TrackView) {
+	if l == nil || l.At == nil {
+		h.centered("找不到这个列表", nil)
 		return
 	}
-	if l.Failed != nil && l.Failed() {
-		h.centered(c, "加载失败，请稍后重试", l.Retry)
-		return
-	}
-	// At is intentionally called while the list is built. It starts the first
-	// page and leaves the pager state independent from UI rebuilds.
-	if l.Total != nil && l.Total() < 0 {
-		// Start the hero request while the first page is still a skeleton. The
-		// first real frame should never be the one that starts downloading it.
-		if view.Cover != "" {
-			h.host.Artwork(view.Cover, 636)
+	l.At(0)
+	ready := h.watchHero(view.Cover)
+	ui.DynamicOn(l.viewStatus, func(status paging.ViewStatus) {
+		switch {
+		case status.Failed:
+			h.centered("加载失败，请稍后重试", l.Retry)
+		case status.Total < 0:
+			h.platformTrackSkeleton(view)
+		case status.Total == 0:
+			h.centered("这里还没有歌曲", nil)
+		default:
+			ui.Show(ready, func() { h.renderTrackRows(l, status.Total, view) }, func() { h.platformTrackSkeleton(view) })
 		}
-		l.At(0)
-		h.platformTrackSkeleton(c, view)
-		return
-	}
-	total := l.Len()
-	if total == 0 {
-		h.centered(c, "这里还没有歌曲", nil)
-		return
-	}
-	if !h.platformHeroReady(c, view.Cover) {
-		h.platformTrackSkeleton(c, view)
-		return
-	}
-	h.prefetchTrackArtwork(l, total, c)
-	get := l.At
+	})
+}
+
+func (h *Home) renderTrackRows(l *trackList, total int, view TrackView) {
 	play := view.OnPlay
 	if play == nil {
 		play = func(int) {}
 	}
-
-	var footer []func(*ui.Context)
+	var footer []func()
 	if view.Footer != nil {
 		footer = append(footer, view.Footer)
 	}
-	h.trackRowsProviderOptions(c, total, get, play, true, trackRowsOptions{
-		Menu:      view.Menu,
-		Liked:     view.Liked,
-		Favorite:  view.Favorite,
-		ShowAlbum: view.ShowAlbum,
-	}, func(c *ui.Context) {
+	h.trackRowsProviderOptions(total, l, play, true, trackRowsOptions{
+		Menu: view.Menu, Liked: view.Liked, Favorite: view.Favorite, ShowAlbum: view.ShowAlbum,
+	}, func() {
 		if view.Header != nil {
-			view.Header(c)
+			view.Header()
 		} else {
-			h.listHeading(c, view.Title, view.Sub)
+			h.listHeading(view.Title, view.Sub)
 		}
 	}, footer...)
 }
 
-// platformHeroReady gates only the detail cover. A slow thumbnail must never
-// keep the page behind its skeleton, and a slow hero must not hold it forever.
-func (h *Home) platformHeroReady(c *ui.Context, cover string) bool {
-	if cover == "" {
-		return true
+func (h *Home) watchHero(url string) func() bool {
+	if url == "" {
+		return func() bool { return true }
 	}
-	if h.platformHeroSince.IsZero() {
-		h.platformHeroSince = c.Now()
-	}
-	if _, ready := h.host.Artwork(cover, 636); ready {
-		return true
-	}
-	if c.Now().Sub(h.platformHeroSince) >= 450*time.Millisecond {
-		return true
-	}
-	c.After(40 * time.Millisecond)
-	return false
+	art := pluginapi.ArtworkView(h.host, url, 636)
+	fallback := ui.NewSignal(false)
+	stop := ui.Current().After(450*time.Millisecond, func() { fallback.Set(true) })
+	ui.OnCleanup(stop)
+	return func() bool { return fallback.Get() || art() != nil }
 }
 
-func (h *Home) prefetchTrackArtwork(l *trackList, total int, c *ui.Context) {
-	if l == nil || l.At == nil {
-		return
-	}
-	_, height := c.Size()
-	count := max(12, int(height/54)+6)
-	count = min(count, total)
-	urls := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		if tr := l.At(i); tr != nil {
-			urls = append(urls, tr.Album.PicURL)
-		}
-	}
-	for _, url := range urls {
-		h.host.Artwork(url, 96)
-	}
-}
+func (h *Home) trackRow(i int, tr *pluginapi.Track, view TrackView) {
+	c := ui.Current()
 
-func (h *Home) trackRow(c *ui.Context, i int, tr *pluginapi.Track, view TrackView) {
-	w, _ := c.Size()
-	wide := w-sidebarWidth > 820
+	wide := func() bool { return c.Size().Get().Width-sidebarWidth > 820 }
 	if tr == nil {
-		h.pendingTrackRow(c, i, wide, true, view.ShowAlbum)
+		h.pendingTrackRow(i, wide, true, view.ShowAlbum)
 		return
 	}
 	play := view.OnPlay
 	if play == nil {
 		play = func(int) {}
 	}
-	h.providerTrackRow(c, i, tr, h.currentTrack(), 0, w-sidebarWidth > 820, true, trackRowsOptions{
+	h.providerTrackRow(i, tr, 0, wide, true, trackRowsOptions{
 		Menu: view.Menu, Liked: view.Liked, Favorite: view.Favorite, ShowAlbum: view.ShowAlbum,
 	}, play)
 }
 
-func (h *Home) pageList(c *ui.Context, key string, state *ui.ListState, rows int, row func(int)) {
-	top, bottom := h.insets(c)
-	h.underTop, h.underBottom = true, true
-	ui.List(c.Key(key), state, rows, func(i int) {
-		ui.Column(c).Children(func() {
-			if i == 0 {
-				h.startMark(c)
-			}
-			row(i)
-			if i == rows-1 {
-				h.endMark(c)
-			}
-		})
-	}).Grow(1).Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12).ScrollbarInsets(top, 0, bottom, 0)
+func rowIndices(rows int) []int {
+	indices := make([]int, rows)
+	for i := range indices {
+		indices[i] = i
+	}
+	return indices
 }
 
-func (h *Home) trackRowsProviderOptions(c *ui.Context, total int, get func(int) *pluginapi.Track, play func(int), covers bool, options trackRowsOptions, header func(c *ui.Context), footer ...func(c *ui.Context)) {
-	cur := h.currentTrack()
+func (h *Home) pageList(key string, scroll *ui.ScrollState, rows int, row func(int)) *ui.ListElement[int, int] {
+	top, bottom := h.insets()
+	if scroll == nil {
+		scroll = ui.NewScrollState()
+	}
+	list := ui.List(rowIndices(rows), func(i int) int { return i }, func(i int, _ ui.ListRow) {
+		ui.Column().Children(func() { row(i) })
+	})
+	list.Key(key).Style(s.Grow(1), s.Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)).
+		ScrollbarInsets(s.Pad(top, 0, bottom, 0)).TrackScroll(scroll)
+	h.followScrollEdges(scroll)
+	return list
+}
+
+func (h *Home) trackRowsProviderOptions(total int, pager *trackList, play func(int), covers bool, options trackRowsOptions, header func(), footer ...func()) {
+	c := ui.Current()
 	// A song's menu can take it out of the playlist it is listed in.
 	var pid int64
 	if h.route.Page == PagePlaylist {
 		pid = h.route.ID
 	}
-	w, _ := c.Size()
-	// An album's page has no column of the album its songs are on.
-	wide := w-sidebarWidth > 820
-	top, bottom := h.insets(c)
-	// Rows out of view are not built, their marks with them: a list
-	// scrolled away from its start or end has content under the bars.
-	h.underTop, h.underBottom = true, true
+
+	wide := func() bool { return c.Size().Get().Width-sidebarWidth > 820 }
+	top, bottom := h.insets()
 	rows := total + 1 + len(footer)
-	ui.List(c.Key(h.route), &h.trackList, rows, func(i int) {
+
+	list := ui.List(rowIndices(rows), func(i int) int { return i }, func(i int, _ ui.ListRow) {
 		if i == 0 {
-			ui.Column(c).Children(func() {
-				h.startMark(c)
-				header(c)
+			ui.Column().Children(func() {
+				header()
 			})
 			return
 		}
-		if i == rows-1 {
-			defer h.endMark(c)
-		}
 		if i > total {
-			footer[i-total-1](c)
+			footer[i-total-1]()
 			return
 		}
 		i--
-		tr := get(i)
-		if tr == nil {
-			h.pendingTrackRow(c, i, wide, covers, options.ShowAlbum)
-			return
-		}
-		h.providerTrackRow(c, i, tr, cur, pid, wide, covers, options, play)
-	}).Grow(1).Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12).ScrollbarInsets(top, 0, bottom, 0)
+		updated := pager.watchPage(i)
+		ui.DynamicOn(updated, func(uint64) {
+			item := pager.peek(i)
+			if item == nil {
+				h.pendingTrackRow(i, wide, covers, options.ShowAlbum)
+				return
+			}
+			tr := *item
+			h.providerTrackRow(i, &tr, pid, wide, covers, options, play)
+		})
+	})
+	list.Key(h.route).Style(s.Grow(1), s.Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)).
+		ScrollbarInsets(s.Pad(top, 0, bottom, 0)).TrackScroll(h.trackScroll)
+	h.followScrollEdges(h.trackScroll)
 }
 
-func (h *Home) providerTrackRow(c *ui.Context, i int, tr *pluginapi.Track, cur *pluginapi.Track, pid int64, wide, covers bool, options trackRowsOptions, play func(int)) {
+func (h *Home) providerTrackRow(i int, tr *pluginapi.Track, pid int64, wide func() bool, covers bool, options trackRowsOptions, play func(int)) {
+	c := ui.Current()
 	p := paletteFor(c.Theme())
-	playing := cur != nil && cur.ID == tr.ID
-	row := ui.ButtonBase(c.Key(tr.ID)).Height(54).PaddingX(12).Gap(14).Radius(10).AlignItems(ui.Center).FocusRing(false).Label(tr.Name)
+	playing := func() bool {
+		current := h.currentTrack()
+		return current != nil && current.ID == tr.ID
+	}
+	row := ui.ButtonBase().Key(tr.ID).Style(s.Height(54), s.Padding(0, 12, 0, 12), s.Gap(14), s.Radius(10), s.Align(s.Center)).FocusRing(false).Label(tr.Name)
 	if options.Menu != nil {
 		row.ContextMenu(func(m *ui.Menu) { options.Menu(m, tr, pid) })
 	}
-	hovered := row.Hovered()
-	bg := ui.Transparent
-	switch {
-	case playing:
-		bg = p.accent.Alpha(0.09)
-	case hovered:
-		bg = p.hover
-	}
-	row.Background(row.AnimateColor("bg", bg, ui.Animation{Duration: 100 * time.Millisecond}))
+
+	hovered := ui.NewSignal(false)
+	row.OnHover(hovered.Set)
+	bg := ui.AnimateColorTo(func() s.Color {
+		switch {
+		case playing():
+			return p.accent.Alpha(.09)
+		case hovered.Get():
+			return p.hover
+		default:
+			return s.Transparent
+		}
+	}, ui.Animation{Duration: 100 * time.Millisecond})
+	row.Style(s.Background(bg.Get))
 	if !tr.Playable() {
-		row.Opacity(0.42)
+
+		row.Style(ui.LiveOpacity(0.42))
 	}
 	row.Children(func() {
-		ui.Box(c).Width(26).Center().Children(func() {
-			switch {
-			case playing:
-				h.nowPlayingBars(c)
-			case hovered && tr.Playable():
-				ui.Icon(c, iconPlaySolid).Size(13, 13).TextColor(p.text)
-			default:
-				ui.Textf(c, "%d", i+1).FontSize(13).FontFeatures("tnum").TextColor(p.faint)
-			}
+		ui.Box().Style(s.Width(26), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+
+			ui.Show(playing, h.nowPlayingBars, func() {
+				ui.Show(func() bool { return hovered.Get() && tr.Playable() }, func() {
+					ui.Icon(iconPlaySolid).Style(s.Width(13), s.Height(13), s.TextColor(p.text))
+				}, func() {
+					ui.Textf("%d", i+1).Style(s.FontSize(13), s.FontFeatures("tnum"), s.TextColor(p.faint))
+				})
+			})
 		})
 		if covers {
-			h.cover(c, tr.Album.PicURL, 96, 38, 6)
+			h.cover(tr.Album.PicURL, 96, 38, 6)
 		}
-		ui.Column(c).Grow(3).Basis(0).MinWidth(0).Gap(3).Children(func() {
-			name := p.text
-			if playing {
-				name = p.accent
+		ui.Column().Style(s.Grow(3), s.Basis(0), s.MinWidth(0), s.Gap(3)).Children(func() {
+			name := func() s.Color {
+				if playing() {
+					return p.accent
+				}
+				return p.text
 			}
-			spans := []ui.Span{{Text: tr.Name, Weight: 500, Color: name}}
-			if len(tr.Alias) > 0 {
-				spans = append(spans, ui.Span{Text: "（" + tr.Alias[0] + "）", Color: p.faint})
-			}
-			ui.RichText(c, spans...).FontSize(14).SingleLine()
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Spans(func() []ui.Span {
+				spans := []ui.Span{{Text: tr.Name, Style: s.Of(s.FontWeight(500), s.TextColor(name()))}}
+				if len(tr.Alias) > 0 {
+					spans = append(spans, ui.Span{Text: "（" + tr.Alias[0] + "）", Style: s.TextColor(p.faint)})
+				}
+				return spans
+			}).Style(s.FontSize(14), s.SingleLine(true))
+			ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+
 				if !tr.Playable() {
-					ui.Text(c, "VIP").FontSize(9).FontWeight(800).TextColor(p.accent).Padding(0, 4).Radius(3).Border(1, p.accent.Alpha(0.6))
+
+					ui.Text("VIP").Style(s.FontSize(9), s.FontWeight(800), s.TextColor(p.accent), s.Padding(0, 4), s.Radius(3), s.BorderWidth(1), s.BorderColor(p.accent.Alpha(0.6)))
 				}
-				h.artistLinks(c, tr, p.muted, p.text).FontSize(12.5).SingleLine().Shrink(1).MinWidth(0)
+				h.artistLinks(tr, p.muted, p.text).Style(s.FontSize(12.5), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
+
 				if tr.Reason != "" {
-					ui.Text(c, tr.Reason).FontSize(10.5).FontWeight(600).TextColor(p.accent).Padding(1, 6).Radius(999).Background(p.accent.Alpha(0.1)).SingleLine()
+
+					ui.Text(tr.Reason).Style(s.FontSize(10.5), s.FontWeight(600), s.TextColor(p.accent), s.Padding(1, 6), s.Radius(999), s.Background(p.accent.Alpha(0.1)), s.SingleLine(true))
 				}
 			})
 		})
-		if wide && options.ShowAlbum {
-			album := ui.RichText(c).Grow(2).Basis(0).MinWidth(0).FontSize(12.5).TextColor(p.muted).SingleLine()
+		ui.Show(func() bool { return options.ShowAlbum && wide() }, func() {
+
+			album := ui.RichText(func() {}).Style(s.Grow(2), s.Basis(0), s.MinWidth(0), s.FontSize(12.5), s.TextColor(p.muted), s.SingleLine(true))
 			album.Children(func() {
+
 				if tr.Album.ID == 0 {
-					ui.Text(c, tr.Album.Name)
+					ui.Text(tr.Album.Name)
 				} else {
-					h.link(c.Key("album"), tr.Album.Name, p.muted, p.text, Route{Page: "album", Kind: "album", ID: tr.Album.ID})
+
+					h.link(tr.Album.Name, p.muted, p.text, Route{Page: "album", Kind: "album", ID: tr.Album.ID})
 				}
 			})
-		}
+		})
 		// A liked song's heart shows; the others' as the pointer is on them.
-		ui.Box(c).Size(32, 32).Center().Children(func() {
+		ui.Box().Style(s.Width(32), s.Height(32), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			if options.Liked != nil {
-				liked := tr.Fav || options.Liked(tr.ID)
-				if liked || hovered {
-					h.sharedLikeButton(c.Key("platform-like"), tr, liked, p.muted, options.Favorite)
+				liked := func() bool {
+					h.favoritesRevision().Get()
+					return h.isFavorite(tr)
 				}
+				ui.Show(func() bool { return liked() || hovered.Get() }, func() {
+					ui.DynamicOn(liked, func(on bool) { h.sharedLikeButton(tr, on, p.muted, options.Favorite) })
+				})
 			}
 		})
-		ui.Text(c, clock(tr.Length())).FontSize(12.5).FontFeatures("tnum").TextColor(p.faint).Width(44).TextAlign(ui.End)
+
+		ui.Text(clock(tr.Length())).Style(s.FontSize(12.5), s.FontFeatures("tnum"), s.TextColor(p.faint), s.Width(44), s.TextAlign(s.End))
 	})
-	if row.Clicked() && tr.Playable() {
-		play(i)
-	}
+
+	row.OnClick(func() {
+		if tr.Playable() {
+			play(i)
+		}
+	})
 }
 
-func (h *Home) pendingTrackRow(c *ui.Context, i int, wide, covers, showAlbum bool) {
-	h.platformTrackRowSkeleton(c.Key(fmt.Sprintf("pending-%d", i)), pageShimmer(c), i, wide, covers, showAlbum)
+func (h *Home) pendingTrackRow(i int, wide func() bool, covers, showAlbum bool) {
+
+	h.platformTrackRowSkeleton(pageShimmer(), i, wide, covers, showAlbum)
 }
 
-func (h *Home) sharedLikeButton(c *ui.Context, tr *pluginapi.Track, liked bool, color ui.Color, favorite func(pluginapi.Track, bool)) ui.Element {
+func (h *Home) sharedLikeButton(tr *pluginapi.Track, liked bool, color s.Color, favorite func(pluginapi.Track, bool)) ui.Element {
+	c := ui.Current()
 	icon, label := iconHeart, "喜欢"
 	if liked {
 		icon, label, color = iconHeartFill, "取消喜欢", paletteFor(c.Theme()).like
 	}
-	b := iconButton(c, icon, 15, color, label)
-	if b.Clicked() && favorite != nil {
-		favorite(*tr, !liked)
-	}
+	b := iconButton(icon, 15, color, label)
+
+	b.OnClick(func() {
+		if favorite != nil {
+			favorite(*tr, !liked)
+		}
+	})
 	return b
 }
 
@@ -274,34 +275,37 @@ type trackRowsOptions struct {
 	ShowAlbum bool
 }
 
-func (h *Home) artistLinks(c *ui.Context, tr *pluginapi.Track, color, hover ui.Color, album ...bool) ui.Element {
-	return ui.RichText(c).TextColor(color).Children(func() {
+func (h *Home) artistLinks(tr *pluginapi.Track, color, hover s.Color, album ...bool) ui.Element {
+	return ui.RichText(func() {
+
 		for i, artist := range tr.Artists {
 			if i > 0 {
-				ui.Text(c, ", ")
+				ui.Text(", ")
 			}
 			if artist.ID == 0 {
-				ui.Text(c, artist.Name)
+				ui.Text(artist.Name)
 			} else {
-				h.link(c.Key(i), artist.Name, color, hover, Route{Page: "artist", Kind: "artist", ID: artist.ID})
+
+				h.link(artist.Name, color, hover, Route{Page: "artist", Kind: "artist", ID: artist.ID})
 			}
 		}
+
 		if len(album) > 0 && album[0] && tr.Album.Name != "" {
-			ui.Text(c, " — ")
+			ui.Text(" — ")
 			if tr.Album.ID == 0 {
-				ui.Text(c, tr.Album.Name)
+				ui.Text(tr.Album.Name)
 			} else {
-				h.link(c.Key("album"), tr.Album.Name, color, hover, Route{Page: "album", Kind: "album", ID: tr.Album.ID})
+
+				h.link(tr.Album.Name, color, hover, Route{Page: "album", Kind: "album", ID: tr.Album.ID})
 			}
 		}
-	})
+	}).Style(s.TextColor(color))
 }
 
-func (h *Home) link(c *ui.Context, text string, color, hover ui.Color, route Route) {
-	link := ui.Link(c, text, "").TextColor(color)
-	if link.Hovered() {
-		link.TextColor(hover)
-	}
+func (h *Home) link(text string, color, hover s.Color, route Route) {
+	link := ui.Link(text, "").Style(s.TextColor(color))
+
+	link.Style(s.Hover(s.TextColor(hover)))
 	link.OnClick(func() {
 		h.showRoute(route)
 	})

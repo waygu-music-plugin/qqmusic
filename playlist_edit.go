@@ -3,14 +3,17 @@ package qqmusic
 import (
 	"strings"
 
-	"github.com/waygu-music-plugin/sdk/pluginapi"
 	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
+	"github.com/waygu-music-plugin/sdk/pluginapi"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func (h *Home) openNewPlaylist() {
-	h.nameOpen, h.name, h.editing, h.pending, h.nameErr = true, "", nil, nil, ""
+	h.name, h.editing, h.pending, h.nameErr = "", nil, nil, ""
+	h.refreshPlaylistDialog()
+	h.nameOpen.Set(true)
 }
 
 func (h *Home) requestAddToPlaylist(plID int64, tr pluginapi.Track) {
@@ -18,6 +21,8 @@ func (h *Home) requestAddToPlaylist(plID int64, tr pluginapi.Track) {
 	go func() {
 		err := backend.AddToPlaylist(ctx, plID, tr.ID)
 		h.postResult(ctx, func() {
+			defer h.refreshPlaylistDialog()
+			defer h.refreshAccount()
 			if err != nil {
 				h.host.Toast("加入歌单失败，请稍后再试")
 				return
@@ -36,62 +41,77 @@ func (h *Home) requestAddToPlaylist(plID int64, tr pluginapi.Track) {
 }
 
 func (h *Home) playlistMenu(m *ui.Menu, pl pluginapi.Playlist) {
-	if m.Item("重命名…").Chosen() {
-		h.nameOpen, h.name, h.editing, h.pending, h.nameErr = true, pl.Name, &pl, nil, ""
+	m.Item("重命名…").OnClick(func() {
+		h.name, h.editing, h.pending, h.nameErr = pl.Name, &pl, nil, ""
+		h.refreshPlaylistDialog()
+		h.nameOpen.Set(true)
 		return
-	}
-	if m.Item("删除歌单…").Chosen() {
+	})
+	m.Item("删除歌单…").OnClick(func() {
 		h.confirmRemove(pl, false)
-	}
+	})
 }
 
 // confirmRemove asks before deleting a made playlist or unfavouriting a
 // saved one, as the reference does.
 func (h *Home) confirmRemove(pl pluginapi.Playlist, saved bool) {
 	h.removing, h.removeSaved = &pl, saved
-	h.removeOpen, h.removeErr, h.removeBusy = true, "", false
+	h.removeErr, h.removeBusy = "", false
+	h.refreshPlaylistDialog()
+	h.removeOpen.Set(true)
 }
 
-func (h *Home) removeDialog(c *ui.Context) {
-	if !h.removeOpen || h.removing == nil {
-		return
+type playlistDialogStatus struct {
+	nameError, removeError string
+	removing               bool
+}
+
+func (h *Home) refreshPlaylistDialog() {
+	if h.playlistDialogStatus != nil {
+		h.playlistDialogStatus.Set(playlistDialogStatus{h.nameErr, h.removeErr, h.removeBusy})
 	}
-	t := c.Theme()
-	pl := *h.removing
-	title, action, desc := "删除歌单", "删除", "删除后无法恢复，歌单里的歌曲不会被删除。"
-	if h.removeSaved {
-		title, action, desc = "取消收藏", "取消收藏", "取消后，这个歌单会从「收藏的歌单」里移除。"
-	}
-	ui.DialogBase(c.Key("qq-remove-playlist"), &h.removeOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.35))
-		panel.Width(360).Padding(24).Radius(18).Gap(14).Background(t.Background).Border(1, t.Border).
-			Shadow(0, 24, 60, -12, ui.RGBA(0, 0, 0, 0.4))
-		ui.Text(c, title).FontSize(17).FontWeight(700)
-		ui.Text(c, "「"+pl.Name+"」").FontSize(13.5)
-		ui.Text(c, desc).FontSize(12.5).TextColor(t.TextMuted).LineHeight(1.45)
-		if h.removeBusy {
-			ui.Text(c, "正在处理…").FontSize(12.5).TextColor(t.TextMuted)
-			bone(c, 2).Width(312).Height(4)
+}
+
+func playlistDialogFrame(backdrop, panel ui.Element, key string, width float32) {
+	backdrop.Style(s.Background(s.RGBA(0, 0, 0, .35)))
+	panel.Key(key).Style(s.Width(width), s.Padding(24), s.Radius(18), s.Gap(14),
+		s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Shadow(s.BoxShadow{Y: 24, Blur: 60, Spread: -12, Color: s.RGBA(0, 0, 0, .4)}))
+}
+
+func (h *Home) removeDialog() {
+	ui.DialogBase(h.removeOpen, func(backdrop, panel ui.Element) {
+		if h.removing == nil {
+			return
 		}
-		if h.removeErr != "" {
-			ui.Text(c, h.removeErr).FontSize(12.5).TextColor(t.Accent)
+		pl := *h.removing
+		saved := h.removeSaved
+		title, action, desc := "删除歌单", "删除", "删除后无法恢复，歌单里的歌曲不会被删除。"
+		if saved {
+			title, action, desc = "取消收藏", "取消收藏", "取消后，这个歌单会从「收藏的歌单」里移除。"
 		}
-		ui.Row(c).Gap(10).Justify(ui.End).Children(func() {
-			if actionPill(c, "qq-remove-cancel", nil, "取消", false).Clicked() {
-				h.removeOpen = false
-			}
-			b := actionPill(c, "qq-remove-confirm", nil, action, true)
-			if h.removeBusy {
-				b.Disabled(true)
-			}
-			if b.Clicked() {
-				h.finishRemove(pl, h.removeSaved)
-			}
+		playlistDialogFrame(backdrop, panel, "qq-remove-playlist", 360)
+		ui.Text(title).Style(s.FontSize(17), s.FontWeight(700))
+		ui.Text("「" + pl.Name + "」").Style(s.FontSize(13.5))
+		ui.Text(desc).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+		busy := func() bool { return h.playlistDialogStatus.Get().removing }
+		ui.Show(busy, func() {
+			ui.Text("正在处理…").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+			bone(2).Style(s.Width(312), s.Height(4))
+		})
+		failure := func() string { return h.playlistDialogStatus.Get().removeError }
+		ui.Show(func() bool { return failure() != "" }, func() {
+			ui.Text(failure).Style(s.FontSize(12.5), s.TextColor(s.Palette.Accent))
+		})
+		ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
+			actionPill("qq-remove-cancel", nil, "取消", false).OnClick(func() { h.removeOpen.Set(false) })
+			actionPill("qq-remove-confirm", nil, action, true).AccessDisabled(busy).OnClick(func() { h.finishRemove(pl, saved) })
 		})
 	})
 }
 
 func (h *Home) finishRemove(pl pluginapi.Playlist, saved bool) {
+	defer h.refreshPlaylistDialog()
 	ctx := h.scope
 	if h.removeBusy {
 		return
@@ -105,13 +125,15 @@ func (h *Home) finishRemove(pl pluginapi.Playlist, saved bool) {
 			err = backend.DeletePlaylist(ctx, pl.ID)
 		}
 		h.postResult(ctx, func() {
+			defer h.refreshPlaylistDialog()
+			defer h.refreshAccount()
 			h.removeBusy = false
 			if err != nil {
 				h.removeErr = "操作失败，请稍后再试"
 				h.host.Invalidate()
 				return
 			}
-			h.removeOpen = false
+			h.removeOpen.Set(false)
 			lists := h.state.Playlists()
 			out := lists[:0]
 			for _, item := range lists {
@@ -136,37 +158,31 @@ func (h *Home) finishRemove(pl pluginapi.Playlist, saved bool) {
 	}()
 }
 
-func (h *Home) playlistDialog(c *ui.Context) {
-	if !h.nameOpen {
-		return
-	}
-	t := c.Theme()
-	ui.DialogBase(c.Key("qq-playlist-name"), &h.nameOpen, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.35))
-		panel.Width(340).Padding(24).Radius(18).Gap(14).Background(t.Background).Border(1, t.Border).
-			Shadow(0, 24, 60, -12, ui.RGBA(0, 0, 0, 0.4))
+func (h *Home) playlistDialog() {
+	ui.DialogBase(h.nameOpen, func(backdrop, panel ui.Element) {
+		playlistDialogFrame(backdrop, panel, "qq-playlist-name", 340)
 		title := "新建歌单"
 		if h.editing != nil {
 			title = "重命名歌单"
 		}
-		ui.Text(c, title).FontSize(17).FontWeight(700)
-		in := ui.TextInput(c.Key("qq-playlist-name-input"), &h.name).Placeholder("歌单名称").Label("歌单名称").FontSize(14).AutoFocus()
-		if h.nameErr != "" {
-			ui.Text(c, h.nameErr).FontSize(12.5).TextColor(t.Accent)
-		}
-		ui.Row(c).Gap(10).Justify(ui.End).Children(func() {
-			if actionPill(c, "qq-playlist-name-cancel", nil, "取消", false).Clicked() {
-				h.nameOpen = false
-			}
-			save := actionPill(c, "qq-playlist-name-save", nil, "保存", true)
-			if save.Clicked() || in.Submitted() {
-				h.savePlaylistName()
-			}
+		ui.Text(title).Style(s.FontSize(17), s.FontWeight(700))
+		name := ui.NewSignal(h.name)
+		submit := func() { h.name = name.Get(); h.savePlaylistName() }
+		input := ui.TextInput(name).Placeholder("歌单名称").OnSubmit(submit)
+		input.Element.Key("qq-playlist-name-input").Label("歌单名称").Style(s.FontSize(14)).AutoFocus()
+		failure := func() string { return h.playlistDialogStatus.Get().nameError }
+		ui.Show(func() bool { return failure() != "" }, func() {
+			ui.Text(failure).Style(s.FontSize(12.5), s.TextColor(s.Palette.Accent))
+		})
+		ui.Row().Style(s.Gap(10), s.Justify(s.End)).Children(func() {
+			actionPill("qq-playlist-name-cancel", nil, "取消", false).OnClick(func() { h.nameOpen.Set(false) })
+			actionPill("qq-playlist-name-save", nil, "保存", true).OnClick(submit)
 		})
 	})
 }
 
 func (h *Home) savePlaylistName() {
+	defer h.refreshPlaylistDialog()
 	ctx := h.scope
 	name := strings.TrimSpace(h.name)
 	if name == "" {
@@ -179,6 +195,8 @@ func (h *Home) savePlaylistName() {
 		go func() {
 			err := backend.RenamePlaylist(ctx, pl.ID, name)
 			h.postResult(ctx, func() {
+				defer h.refreshPlaylistDialog()
+				defer h.refreshAccount()
 				if err != nil {
 					h.nameErr = "重命名失败，请稍后再试"
 					h.host.Invalidate()
@@ -191,7 +209,7 @@ func (h *Home) savePlaylistName() {
 					}
 				}
 				h.state.SetPlaylists(lists)
-				h.nameOpen = false
+				h.nameOpen.Set(false)
 				h.host.Invalidate()
 			})
 		}()
@@ -208,6 +226,8 @@ func (h *Home) savePlaylistName() {
 			err = backend.AddToPlaylist(ctx, pl.ID, ids...)
 		}
 		h.postResult(ctx, func() {
+			defer h.refreshPlaylistDialog()
+			defer h.refreshAccount()
 			if err != nil || pl == nil {
 				h.nameErr = "新建歌单失败，请稍后再试"
 				h.host.Invalidate()
@@ -215,7 +235,7 @@ func (h *Home) savePlaylistName() {
 			}
 			lists := h.state.Playlists()
 			h.state.SetPlaylists(append([]pluginapi.Playlist{playlist(*pl)}, lists...))
-			h.nameOpen = false
+			h.nameOpen.Set(false)
 			h.host.Invalidate()
 		})
 	}()

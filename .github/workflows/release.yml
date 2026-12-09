@@ -54,8 +54,17 @@ jobs:
           if visibility=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$visibility" = true
           else
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" \
-              --notes 'Wagyu Music 插件协议 v1，提供 Windows、macOS 和 Linux 的 amd64、arm64 版本。'
+            notes=(--notes 'Wagyu Music 插件协议 v1，提供 Windows、macOS 和 Linux 的 amd64、arm64 版本。')
+            if [[ -f CHANGELOG.md ]]; then
+              awk -v heading="## ${TAG#v}" '
+                /^## / { inside = ($0 == heading); next }
+                inside
+              ' CHANGELOG.md | sed '/./,$!d' > "$RUNNER_TEMP/notes.md"
+              if [[ -s "$RUNNER_TEMP/notes.md" ]]; then
+                notes=(--notes-file "$RUNNER_TEMP/notes.md")
+              fi
+            fi
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" "${notes[@]}"
           fi
           cd "$RUNNER_TEMP/plugin-assets"
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*.zip manifest.json catalog.json SHA256SUMS

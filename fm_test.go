@@ -71,11 +71,13 @@ func TestQQFMRefillsAndCancelsOnExit(t *testing.T) {
 			t.Fatal("the radio did not deliver its batch")
 		}
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		home.fmCard(c)
-		if name := pl.Radio(); name != "" {
-			home.radioChip(c, name)
-		}
+	tt := ui.NewTester(func() {
+		home.fmCard()
+		ui.DynamicOn(pl.Radio, func(name string) {
+			if name != "" {
+				home.radioChip(name)
+			}
+		})
 	}, 1200, 800)
 	if err := tt.Click("开始收听"); err != nil {
 		t.Fatal(err)

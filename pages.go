@@ -9,85 +9,157 @@ import (
 	"strings"
 	"time"
 
+	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
+	"github.com/waygu-music-plugin/sdk/desktop"
 	"github.com/waygu-music-plugin/sdk/pluginapi"
 	"github.com/waygu-music-plugin/sdk/pluginapi/paging"
-	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (h *Home) columns(c *ui.Context, min float32) int {
-	w, _ := c.Size()
+func (h *Home) columns(min float32) int {
+	c := ui.Current()
+	w := c.Size().Get().Width
 	inner := w - 232 - 80
 	return max(2, int((float32(inner)+20)/(min+20)))
 }
 
-func (h *Home) homePage(c *ui.Context) {
-	if h.homeLoading && len(h.featured) == 0 && len(h.charts) == 0 {
-		h.platformTrackSkeleton(c, TrackView{})
-		return
+func (h *Home) homePage() {
+	type status struct {
+		loading bool
+		message string
 	}
-	if h.homeErr != nil && len(h.featured) == 0 && len(h.charts) == 0 {
-		h.message(c, backend.LoginErrorMessage(h.homeErr), h.loadHome)
-		return
-	}
-	var rows []func(*ui.Context)
-	rows = append(rows, func(c *ui.Context) {
-		now := time.Now()
-		hello := greeting(now)
-		if p := h.state.Profile(); p != nil {
-			hello += "，" + p.Nickname
+	ui.DynamicOn(func() status {
+		h.homeUpdate.Get()
+		if len(h.featured) != 0 || len(h.charts) != 0 {
+			return status{}
 		}
-		ui.Row(c).AlignItems(ui.Center).Gap(16).Margin(0, 0, 18, 0).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-				ui.Text(c, strconv.Itoa(int(now.Month()))+"月"+strconv.Itoa(now.Day())+"日 "+weekday(now)).FontSize(13).TextColor(c.Theme().TextMuted)
-				ui.Text(c, hello).FontSize(30).FontWeight(800).LetterSpacing(-0.6).SingleLine()
-			})
-			if h.state.Profile() != nil {
-				label := "换一批"
-				if h.shelfLoading {
-					label = "更新中…"
-				}
-				b := actionPill(c, "qq-home-refresh", iconReload, label, false)
-				if h.shelfLoading {
-					b.Disabled(true)
-				}
-				if b.Clicked() {
-					h.loadShelves()
-				}
+		if h.homeLoading {
+			return status{loading: true}
+		}
+		if h.homeErr != nil {
+			return status{message: backend.LoginErrorMessage(h.homeErr)}
+		}
+		return status{}
+	}, func(state status) {
+		switch {
+		case state.loading:
+			h.platformTrackSkeleton(TrackView{})
+		case state.message != "":
+			h.message(state.message, h.loadHome)
+		default:
+			h.homeRecommendations()
+		}
+	})
+}
+
+type homeRow struct {
+	kind  homeRowKind
+	shelf int
+}
+
+type homeRowKind uint8
+
+const (
+	homeGreeting homeRowKind = iota
+	homeDaily
+	homeSignIn
+	homeShelfPlaceholder
+	homeShelf
+	homeRecommended
+	homeFeatured
+)
+
+func (h *Home) homeRecommendations() {
+	rows := func() []homeRow {
+		h.homeUpdate.Get()
+		h.shelfUpdate.Get()
+		list := make([]homeRow, 0, len(h.shelves)+5)
+		list = append(list, homeRow{kind: homeGreeting})
+		if len(h.daily) > 0 {
+			list = append(list, homeRow{kind: homeDaily})
+		}
+		if h.state.Profile() == nil {
+			list = append(list, homeRow{kind: homeSignIn})
+		} else if len(h.shelves) == 0 && (h.shelfLoading.Get() || h.homeLoading) {
+			list = append(list, homeRow{kind: homeShelfPlaceholder})
+		}
+		for i := range h.shelves {
+			list = append(list, homeRow{kind: homeShelf, shelf: i})
+		}
+		if len(h.rec) > 0 {
+			list = append(list, homeRow{kind: homeRecommended})
+		}
+		return append(list, homeRow{kind: homeFeatured})
+	}
+	top, bottom := h.insets()
+	scroll := h.listState()
+	list := ui.List(rows, func(row homeRow) homeRow { return row }, func(row homeRow, _ ui.ListRow) {
+		ui.Column().Children(func() { h.homeRecommendationRow(row) })
+	})
+	list.Key("qq-home").Style(style.Grow(1), style.Padding(top+pageGap, pagePad-12, bottom+32, pagePad-12)).
+		ScrollbarInsets(style.Pad(top, 0, bottom, 0)).TrackScroll(scroll)
+	h.followScrollEdges(scroll)
+}
+
+func (h *Home) homeRecommendationRow(row homeRow) {
+	open := func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) }
+	switch row.kind {
+	case homeGreeting:
+		h.homeHeading()
+	case homeDaily:
+		ui.Dynamic(func() { h.homeUpdate.Get(); h.dailyCard() })
+	case homeSignIn:
+		ui.Row().Style(style.Margin(28, 0, 0, 0), style.Align(style.Center), style.Gap(12)).Children(func() {
+			ui.Text("歌曲推荐").Style(style.FontSize(19), style.FontWeight(700), style.Grow(1))
+			actionPill("qq-shelves-login", iconUser, "登录查看推荐", false).OnClick(h.openLogin)
+		})
+	case homeShelfPlaceholder:
+		ui.Dynamic(h.shelfSkeleton)
+	case homeShelf:
+		ui.Dynamic(func() {
+			h.homeUpdate.Get()
+			h.shelfUpdate.Get()
+			if row.shelf < len(h.shelves) {
+				h.shelfSection(h.shelves[row.shelf])
 			}
 		})
-	})
-	if len(h.daily) > 0 {
-		rows = append(rows, h.dailyCard)
+	case homeRecommended:
+		ui.Dynamic(func() {
+			h.homeUpdate.Get()
+			rec := h.rec[:min(len(h.rec), h.columns(168)*2)]
+			h.section("今日为你推荐", rec, open)
+		})
+	case homeFeatured:
+		ui.Dynamic(func() { h.homeUpdate.Get(); h.section("精选歌单", h.featured, open) })
 	}
-	if h.state.Profile() == nil {
-		rows = append(rows, func(c *ui.Context) {
-			ui.Row(c).Margin(28, 0, 0, 0).AlignItems(ui.Center).Gap(12).Children(func() {
-				ui.Text(c, "歌曲推荐").FontSize(19).FontWeight(700).LetterSpacing(-0.3).Grow(1)
-				if actionPill(c, "qq-shelves-login", iconUser, "登录查看推荐", false).Clicked() {
-					h.openLogin()
+}
+
+func (h *Home) homeHeading() {
+	now := time.Now()
+	hello := func() string {
+		h.homeUpdate.Get()
+		if p := h.state.Profile(); p != nil {
+			return greeting(now) + "，" + p.Nickname
+		}
+		return greeting(now)
+	}
+	ui.Row().Style(style.Align(style.Center), style.Gap(16), style.Margin(0, 0, 18, 0)).Children(func() {
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+			ui.Text(strconv.Itoa(int(now.Month()))+"月"+strconv.Itoa(now.Day())+"日 "+weekday(now)).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+			ui.Text(hello).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.SingleLine(true))
+		})
+		ui.Show(func() bool { h.homeUpdate.Get(); return h.state.Profile() != nil }, func() {
+			ui.DynamicOn(h.shelfLoading.Get, func(loading bool) {
+				label := "换一批"
+				if loading {
+					label = "更新中…"
 				}
+				actionPill("qq-home-refresh", iconReload, label, false).Disabled(loading).OnClick(h.loadShelves)
 			})
 		})
-	}
-	if h.state.Profile() != nil && len(h.shelves) == 0 && (h.shelfLoading || h.homeLoading) {
-		rows = append(rows, h.shelfSkeleton)
-	}
-	for _, shelf := range h.shelves {
-		shelf := shelf
-		rows = append(rows, func(c *ui.Context) { h.shelfSection(c, shelf) })
-	}
-	if len(h.rec) > 0 {
-		rec := h.rec[:min(len(h.rec), h.columns(c, 168)*2)]
-		rows = append(rows, func(c *ui.Context) {
-			h.section(c, "今日为你推荐", rec, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
-		})
-	}
-	rows = append(rows, func(c *ui.Context) {
-		h.section(c, "精选歌单", h.featured, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
 	})
-	h.pageList(c, "qq-home", h.listState(), len(rows), func(i int) { rows[i](c) })
 }
 
 func greeting(now time.Time) string {
@@ -109,48 +181,49 @@ func weekday(now time.Time) string {
 	return [...]string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}[now.Weekday()]
 }
 
+var loadRecommendedSongShelves = backend.RecommendedSongShelves
+
 // loadShelves replaces the song recommendations, leaving the rest of Home
 // as it is.
 func (h *Home) loadShelves() {
 	ctx := h.scope
-	if h.shelfLoading || h.state.Profile() == nil {
+	if h.shelfLoading.Peek() || h.state.Profile() == nil {
 		return
 	}
-	h.shelfLoading = true
-	h.host.Invalidate()
+	h.shelfLoading.Set(true)
 	go func() {
-		shelves, err := backend.RecommendedSongShelves(ctx)
+		shelves, err := loadRecommendedSongShelves(ctx)
 		h.postResult(ctx, func() {
-			h.shelfLoading = false
+			h.shelfLoading.Set(false)
 			if err == nil {
 				h.shelves = shelves
 				h.shelfPagers = nil
+				h.refreshShelves()
 			} else {
 				h.host.Toast("歌曲推荐加载失败，请稍后再试")
 			}
-			h.host.Invalidate()
 		})
 	}()
 }
 
 // shelfSkeleton stands in for the song shelves while they load.
-func (h *Home) shelfSkeleton(c *ui.Context) {
-	ui.Text(c, "歌曲推荐").FontSize(19).FontWeight(700).LetterSpacing(-0.3).Margin(28, 0, 0, 12)
-	cols := min(3, max(1, h.columns(c, 240)))
-	ui.Grid(c).Columns(cols).GapX(16).GapY(4).Children(func() {
+func (h *Home) shelfSkeleton() {
+	ui.Text("歌曲推荐").Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3), style.Margin(28, 0, 0, 12))
+	cols := min(3, max(1, h.columns(240)))
+	ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.GapX(16), style.GapY(4)).Children(func() {
 		for i := 0; i < cols*2; i++ {
-			ui.Row(c).Height(76).Padding(6).Gap(10).AlignItems(ui.Center).Children(func() {
-				bone(c, 6).Size(48, 48)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-					bone(c, 4).Width(120).Height(12)
-					bone(c, 4).Width(80).Height(10)
+			ui.Row().Style(style.Height(76), style.Padding(6), style.Gap(10), style.Align(style.Center)).Children(func() {
+				bone(6).Style(style.Width(48), style.Height(48))
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(5)).Children(func() {
+					bone(4).Style(style.Width(120), style.Height(12))
+					bone(4).Style(style.Width(80), style.Height(10))
 				})
 			})
 		}
 	})
 }
 
-func (h *Home) shelfSection(c *ui.Context, shelf backend.SongShelf) {
+func (h *Home) shelfSection(shelf backend.SongShelf) {
 	if h.shelfPagers == nil {
 		h.shelfPagers = map[string]*songShelfPager{}
 	}
@@ -159,108 +232,111 @@ func (h *Home) shelfSection(c *ui.Context, shelf backend.SongShelf) {
 		pager = &songShelfPager{}
 		h.shelfPagers[shelf.Title] = pager
 	}
-	cols := min(3, max(1, h.columns(c, 240)))
+	cols := min(3, max(1, h.columns(240)))
 	pager.layout(len(shelf.Tracks), cols*2)
-	section := ui.Column(c).Gap(0)
-	section.HandleInput(pager.scroll)
+	section := ui.Column().Style(style.Gap(0))
+	section.OnScroll(pager.scroll)
 	if pager.pages() > 1 {
 		section.OnShortcut(0, ui.KeyLeft, func() {
-			if pager.move(-1) {
-				h.host.Invalidate()
-			}
+			pager.move(-1)
 		}).OnShortcut(0, ui.KeyRight, func() {
-			if pager.move(1) {
-				h.host.Invalidate()
-			}
+			pager.move(1)
 		})
 	}
 	section.Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Margin(34, 0, 10, 0).Gap(6).Children(func() {
-			ui.Text(c, shelf.Title).FontSize(19).FontWeight(700).LetterSpacing(-0.3).Grow(1)
-			if actionPill(c, "qq-shelf-play-"+shelf.Title, iconPlay, "播放", false).Clicked() {
+		ui.Row().Style(style.Align(style.Center), style.Margin(34, 0, 10, 0), style.Gap(6)).Children(func() {
+			ui.Text(shelf.Title).Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3), style.Grow(1))
+			actionPill("qq-shelf-play-"+shelf.Title, iconPlay, "播放", false).OnClick(func() {
 				h.play(tracks(shelf.Tracks), pager.start())
-			}
-			prev := ui.ButtonBase(c.Key("qq-shelf-prev")).Size(28, 28).Radius(8).Center().Label("上一组歌曲").Disabled(pager.page <= 0)
-			prev.Children(func() { ui.Icon(c, iconBack).Size(14, 14) })
-			if prev.Clicked() {
+			})
+			prev := ui.ButtonBase().Key("qq-shelf-prev").Style(style.Width(28), style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center)).Label("上一组歌曲").AccessDisabled(func() bool { return pager.readPage() <= 0 })
+			prev.Children(func() { ui.Icon(iconBack).Style(style.Width(14), style.Height(14)) })
+			prev.OnClick(func() {
 				pager.move(-1)
-			}
-			next := ui.ButtonBase(c.Key("qq-shelf-next")).Size(28, 28).Radius(8).Center().Label("下一组歌曲").Disabled(pager.page >= pager.pages()-1)
-			next.Children(func() { ui.Icon(c, iconForward).Size(14, 14) })
-			if next.Clicked() {
+			})
+			next := ui.ButtonBase().Key("qq-shelf-next").Style(style.Width(28), style.Height(28), style.Radius(8), style.Align(style.Center), style.Justify(style.Center)).Label("下一组歌曲").AccessDisabled(func() bool { return pager.readPage() >= pager.pages()-1 })
+			next.Children(func() { ui.Icon(iconForward).Style(style.Width(14), style.Height(14)) })
+			next.OnClick(func() {
 				pager.move(1)
-			}
+			})
 		})
 		if len(shelf.Tracks) == 0 {
-			ui.Text(c, "暂无内容").FontSize(13).TextColor(c.Theme().TextMuted)
+			ui.Text("暂无内容").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 			return
 		}
-		start, end := pager.start(), min(pager.start()+pager.size, len(shelf.Tracks))
-		cur := h.currentTrack()
-		ui.Grid(c).Columns(cols).GapX(16).GapY(4).Children(func() {
-			for i := start; i < end; i++ {
-				tr := track(shelf.Tracks[i])
-				current := cur != nil && cur.ID == tr.ID
-				h.shelfRow(c, shelf, tr, i, current)
-			}
+		ui.DynamicOn(pager.readPage, func(int) {
+			start, end := pager.start(), min(pager.start()+pager.size, len(shelf.Tracks))
+			ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.GapX(16), style.GapY(4)).Children(func() {
+				for i := start; i < end; i++ {
+					tr := track(shelf.Tracks[i])
+					h.shelfRow(shelf, tr, i)
+				}
+			})
 		})
 	})
 }
 
 // shelfRow is one song of a shelf: its cover plays it, with the current
 // song marked, and a heart collects it.
-func (h *Home) shelfRow(c *ui.Context, shelf backend.SongShelf, tr pluginapi.Track, i int, current bool) {
-	t := c.Theme()
-	row := ui.Row(c.Key("qq-shelf-" + shelf.Title + "-" + strconv.FormatInt(tr.ID, 10))).Height(76).Padding(6).Gap(4).Radius(8).AlignItems(ui.Center)
+func (h *Home) shelfRow(shelf backend.SongShelf, tr pluginapi.Track, i int) {
+	row := ui.Row().Key("qq-shelf-"+shelf.Title+"-"+strconv.FormatInt(tr.ID, 10)).Style(style.Height(76), style.Padding(6), style.Gap(4), style.Radius(8), style.Align(style.Center))
 	row.ContextMenu(func(m *ui.Menu) { h.trackMenu(m, &tr, 0) })
-	hovered := row.Hovered()
-	if current {
-		row.Background(t.Accent.Alpha(0.10))
-	} else if hovered {
-		row.Background(t.Text.Alpha(0.04))
-	}
+	hovered := ui.NewSignal(false)
+	current := func() bool { cur := h.currentTrack(); return cur != nil && cur.ID == tr.ID }
+	row.OnHover(hovered.Set).Style(style.Background(func() style.Color {
+		if current() {
+			return h.pal.accent.Alpha(.10)
+		}
+		if hovered.Get() {
+			return h.pal.text.Alpha(.04)
+		}
+		return style.Transparent
+	}))
 	row.Children(func() {
-		b := ui.ButtonBase(c.Key("song")).Grow(1).Shrink(1).MinWidth(0).Gap(10).AlignItems(ui.Center).FocusRing(false).Label(tr.Name)
+		b := ui.ButtonBase().Key("song").Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(10), style.Align(style.Center)).FocusRing(false).Label(tr.Name)
 		b.Children(func() {
-			ui.Box(c).Size(48, 48).Radius(6).Children(func() {
-				h.coverAtSize(c, tr.Album.PicURL, 48, 6)
-				if hovered || current {
-					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(6).Center().
-						Background(ui.RGBA(0, 0, 0, 0.32)).PassThrough().Children(func() {
-						ui.Icon(c, iconPlay).Size(15, 15).TextColor(ui.RGBA(1, 1, 1, 1))
+			ui.Box().Style(style.Width(48), style.Height(48), style.Radius(6)).Children(func() {
+				h.coverAtSize(tr.Album.PicURL, 48, 6)
+				ui.Show(func() bool { return hovered.Get() || current() }, func() {
+					ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Radius(6), style.Align(style.Center), style.Justify(style.Center), style.Background(style.RGBA(0, 0, 0, 0.32))).PassThrough(true).Children(func() {
+						ui.Icon(iconPlay).Style(style.Width(15), style.Height(15), style.TextColor(style.RGBA(1, 1, 1, 1)))
 					})
-				}
+				})
 			})
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
-				name := t.Text
-				if current {
-					name = t.Accent
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(3)).Children(func() {
+				name := func() style.Color {
+					if current() {
+						return h.pal.accent
+					}
+					return h.pal.text
 				}
-				ui.Text(c, tr.Name).FontSize(13.5).FontWeight(500).TextColor(name).SingleLine()
-				ui.Text(c, tr.ArtistNames()).FontSize(12).TextColor(t.TextMuted).SingleLine()
+				ui.Text(tr.Name).Style(style.FontSize(13.5), style.FontWeight(500), style.TextColor(name), style.SingleLine(true))
+				ui.Text(tr.ArtistNames()).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
 			})
 		})
-		if b.Clicked() {
+		b.OnClick(func() {
 			h.play(tracks(shelf.Tracks), i)
-		}
-		liked := h.state.Liked(tr.ID)
-		hb := ui.ButtonBase(c.Key("like")).Size(24, 24).Radius(12).Center().Label("喜欢")
-		hb.Children(func() {
-			icon, color := iconHeart, t.TextMuted
-			if liked {
-				icon, color = iconHeartFill, ui.Hex("#e5484d")
-			}
-			ui.Icon(c, icon).Size(14, 14).TextColor(color)
 		})
-		if hb.Clicked() {
-			h.favorite(tr, !liked)
-		}
+		liked := func() bool { h.favoritesRevision().Get(); return h.state.Liked(tr.ID) }
+		hb := ui.ButtonBase().Key("like").Style(style.Width(24), style.Height(24), style.Radius(12), style.Align(style.Center), style.Justify(style.Center)).Label("喜欢")
+		hb.Children(func() {
+			ui.DynamicOn(liked, func(on bool) {
+				icon, color := iconHeart, style.Palette.TextMuted
+				if on {
+					icon, color = iconHeartFill, style.Hex("#e5484d")
+				}
+				ui.Icon(icon).Style(style.Width(14), style.Height(14), style.TextColor(color))
+			})
+		})
+		hb.OnClick(func() {
+			h.favorite(tr, !liked())
+		})
 	})
 }
 
 // currentTrack reports what plays when it belongs to QQ Music.
 func (h *Home) currentTrack() *pluginapi.Track {
-	p := h.host.Player()
+	p := h.host.Playback()
 	if p == nil {
 		return nil
 	}
@@ -271,92 +347,105 @@ func (h *Home) currentTrack() *pluginapi.Track {
 	return tr
 }
 
-func (h *Home) dailyCard(c *ui.Context) {
+func (h *Home) dailyCard() {
+	c := ui.Current()
 	if len(h.daily) == 0 {
 		return
 	}
 	songs := h.daily
 	now := time.Now()
 	url := songs[0].Album.PicURL
-	deep, rich, glow := ui.RGBA(26, 28, 32, 1), ui.RGBA(48, 52, 58, 1), ui.RGBA(126, 168, 146, 1)
-	if d, r, g, ok := h.artworkColors(url); ok {
-		deep, rich, glow = d, r, g
-	}
-	blur := h.artworkBackdrop(url)
-	white := ui.RGBA(255, 255, 255, 1)
-	card := ui.ButtonBase(c.Key("qq-daily")).Height(212).Radius(24).FocusRing(false).Label("每日推荐").TextColor(white)
+	white := style.RGB(255, 255, 255)
+	card := ui.ButtonBase().Key("qq-daily").Style(style.Height(212), style.Radius(24), style.TextColor(white)).FocusRing(false).Label("每日推荐")
+	art := pluginapi.DecodedArtworkView(h.host, url, 600, true, card)
+	fallbackDeep, fallbackRich, fallbackGlow := style.RGB(26, 28, 32), style.RGB(48, 52, 58), style.RGB(126, 168, 146)
+	colors := ui.NewMemo(func() [3]style.Color {
+		if deep, rich, glow, ok := artworkColors(art()); ok {
+			return [3]style.Color{deep, rich, glow}
+		}
+		return [3]style.Color{fallbackDeep, fallbackRich, fallbackGlow}
+	})
 	fade := ui.Animation{Duration: 600 * time.Millisecond}
-	deep, rich, glow = card.AnimateColor("deep", deep, fade), card.AnimateColor("rich", rich, fade), card.AnimateColor("glow", glow, fade)
+	deep := ui.AnimateColorTo(func() style.Color { return colors.Get()[0] }, fade)
+	rich := ui.AnimateColorTo(func() style.Color { return colors.Get()[1] }, fade)
+	glow := ui.AnimateColorTo(func() style.Color { return colors.Get()[2] }, fade)
 	still := c.Preferences().ReduceMotion
-	hovered := card.Hovered()
-	ours := h.dailyCurrent()
-	playing := ours && h.dailyActuallyPlaying()
-	sweep := float32(0)
-	if hovered && !still {
-		sweep = card.AnimateTo("sweep", 1, ui.Animation{Duration: 1100 * time.Millisecond, Ease: ui.EaseInOut})
-	} else {
-		card.Jump("sweep", 0)
-	}
-	out := float32(0)
-	if playing {
-		out = 1
-	} else if hovered {
-		out = 0.6
-	}
-	out = card.AnimateTo("out", out, ui.Animation{Spring: ui.SpringOptions{Duration: 700 * time.Millisecond, Bounce: 0.25}})
-	spinning := (playing || hovered) && !still
-	var inner float32
-	if w, _ := c.Size(); w > 0 {
-		inner = w - 232 - 80
-	}
-	showStack := inner >= 620
-	showPicks := inner >= 1040
-	showDay := inner >= 900
-	if showStack {
-		card.Draw(func(p *ui.Painter, r ui.Rect) {
-			angle := float32(0)
-			if spinning {
-				angle = float32(float64(p.Now().UnixMilli()%360000) * 0.1)
-				p.AnimationFrame()
-			}
-			cx := r.X + r.W - 32 - 300 + 64 + 156/2 + dailyRecordOut(out)
-			drawDailyBackdrop(p, r, blur, deep, rich, glow, cx, angle, sweep)
-			if showDay {
-				day := ui.Span{Text: strconv.Itoa(now.Day()), Size: 240, Weight: 800, LetterSpacing: -12, Features: "tnum", Color: ui.RGBA(255, 255, 255, 0.055)}
-				p.Clip(r, 24, func() { p.RichText(r.X+32+300, r.Y+r.H*0.22, 0, day) })
-			}
-
-		})
-	} else {
-		card.Background(deep)
-	}
+	hovered := ui.NewSignal(false)
+	card.OnHover(hovered.Set)
+	ours := h.dailyCurrent
+	playing := func() bool { return ours() && h.dailyActuallyPlaying() }
+	sweep := ui.AnimateTo(func() float32 {
+		if hovered.Get() && !still {
+			return 1
+		}
+		return 0
+	}, ui.Animation{Duration: 1100 * time.Millisecond, Ease: ui.EaseInOut})
+	ui.Watch(hovered.Get, func(inside, _ bool) {
+		if !inside {
+			sweep.Jump(0)
+		}
+	})
+	out := ui.AnimateTo(func() float32 {
+		if playing() {
+			return 1
+		}
+		if hovered.Get() {
+			return .6
+		}
+		return 0
+	}, ui.Animation{Spring: ui.SpringOptions{Duration: 700 * time.Millisecond, Bounce: .25}})
+	spinning := func() bool { return (playing() || hovered.Get()) && !still }
+	inner := func() float32 { return c.Size().Get().Width - sidebarWidth - 80 }
+	showStack := func() bool { return inner() >= 620 }
+	showPicks := func() bool { return inner() >= 1040 }
+	showDay := func() bool { return inner() >= 900 }
+	card.Style(style.Background(deep.Get))
+	ui.Watch(art, func(_, _ pluginapi.DecodedArtwork) { card.Repaint() })
+	ui.Watch(sweep.Get, func(_, _ float32) { card.Repaint() })
+	ui.Watch(spinning, func(_, _ bool) { card.Repaint() })
+	card.Draw(func(p *ui.Painter, r ui.Rect) {
+		if !showStack() {
+			return
+		}
+		angle := float32(0)
+		if spinning() {
+			angle = float32(float64(p.Now().UnixMilli()%360000) * .1)
+			p.RepaintNext()
+		}
+		var blur *ui.Bitmap
+		if current := art(); current != nil {
+			blur = current.Blurred()
+		}
+		cx := r.X + r.W - 32 - 300 + 64 + 156/2 + dailyRecordOut(out.Get())
+		drawDailyBackdrop(p, r, blur, deep.Get(), rich.Get(), glow.Get(), cx, angle, sweep.Get())
+		if showDay() {
+			day := ui.Span{Text: strconv.Itoa(now.Day()), Style: style.Of(style.FontSize(240), style.FontWeight(800), style.LetterSpacing(-12), style.FontFeatures("tnum"), style.TextColor(style.RGBA(255, 255, 255, .055)))}
+			p.Clip(r, 24, func() { p.RichText(r.X+32+300, r.Y+r.H*.22, 0, day) })
+		}
+	})
 	card.Children(func() {
-		ui.Row(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Padding(0, 32).Gap(28).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).Children(func() {
-				ui.Text(c, strconv.Itoa(int(now.Month()))+"月"+strconv.Itoa(now.Day())+"日 "+weekday(now)+" · "+h.dailyNote()).
-					FontSize(12).FontWeight(600).LetterSpacing(0.3).TextColor(ui.RGBA(255, 255, 255, 0.66)).MaxLines(1)
-				ui.Text(c, "每日推荐").FontSize(32).FontWeight(800).LetterSpacing(-0.8).LineHeight(1.15).TextColor(white)
-				ui.Text(c, dailySummary(songs)).FontSize(13).TextColor(ui.RGBA(255, 255, 255, 0.8)).MaxLines(1)
-				ui.Row(c).Gap(10).Margin(12, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-					h.dailyPlayButton(c, songs, ours, playing)
+		ui.Row().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Padding(0, 32), style.Gap(28), style.Align(style.Center)).Children(func() {
+			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(6)).Children(func() {
+				ui.Text(strconv.Itoa(int(now.Month()))+"月"+strconv.Itoa(now.Day())+"日 "+weekday(now)+" · "+h.dailyNote()).
+					Style(style.FontSize(12), style.FontWeight(600), style.LetterSpacing(0.3), style.TextColor(style.RGBA(255, 255, 255, 0.66)), style.MaxLines(1))
+				ui.Text("每日推荐").Style(style.FontSize(32), style.FontWeight(800), style.LetterSpacing(-0.8), style.LineHeight(1.15), style.TextColor(white))
+				ui.Text(dailySummary(songs)).Style(style.FontSize(13), style.TextColor(style.RGBA(255, 255, 255, 0.8)), style.MaxLines(1))
+				ui.Row().Style(style.Gap(10), style.Margin(12, 0, 0, 0), style.Align(style.Center)).Children(func() {
+					h.dailyPlayButton(songs, ours, playing)
 					if h.state.Profile() == nil {
-						if actionPill(c, "qq-home-daily-login", iconUser, "登录", false).Clicked() {
+						actionPill("qq-home-daily-login", iconUser, "登录", false).OnClick(func() {
 							h.openLogin()
-						}
+						})
 					}
 				})
 			})
-			if showPicks {
-				h.dailyPicks(c, songs)
-			}
-			if showStack {
-				h.dailyStack(c, songs, hovered, out, spinning)
-			}
+			ui.Show(showPicks, func() { h.dailyPicks(songs) })
+			ui.Show(showStack, func() { h.dailyStack(songs, hovered.Get, out.Get, spinning) })
 		})
 	})
-	if card.Clicked() {
+	card.OnClick(func() {
 		h.Open(Route{Page: PageDaily})
-	}
+	})
 }
 
 // dailySummary names the first artists of the day's songs and how many.
@@ -415,86 +504,82 @@ func (h *Home) dailyActuallyPlaying() bool {
 }
 
 // dailyPlayButton plays the day's songs, or pauses and resumes them.
-func (h *Home) dailyPlayButton(c *ui.Context, songs []pluginapi.Track, ours, playing bool) {
-	ink := ui.RGBA(24, 30, 28, 1)
-	b := ui.ButtonBase(c.Key("qq-home-play-daily")).Height(38).PaddingX(20).Radius(999).Gap(8).AlignItems(ui.Center).
-		TextColor(ink).Shadow(0, 6, 16, -6, ui.RGBA(0, 0, 0, 0.35))
-	fill := ui.RGBA(255, 255, 255, 1)
-	if b.Hovered() {
-		fill = ui.RGBA(240, 246, 242, 1)
-	}
-	b.Background(b.AnimateColor("bg", fill, ui.Animation{Duration: 120 * time.Millisecond}))
-	pose := ui.Pose{}
-	if b.Pressed() {
-		pose.Scale = 0.95
-	}
-	b.AnimatePose(pose, ui.Snappy)
-	label := "播放"
-	switch {
-	case playing && b.Hovered():
-		label = "暂停播放"
-	case playing:
-		label = "正在播放"
-	case ours:
-		label = "继续播放"
+func (h *Home) dailyPlayButton(songs []pluginapi.Track, ours, playing func() bool) {
+	ink := style.RGBA(24, 30, 28, 1)
+	b := ui.ButtonBase().Key("qq-home-play-daily").Style(style.Height(38), style.Padding(0, 20, 0, 20), style.Radius(999), style.Gap(8), style.Align(style.Center), style.TextColor(ink), style.Shadow(style.BoxShadow{X: 0, Y: 6, Blur: 16, Spread: -6, Color: style.RGBA(0, 0, 0, 0.35)}))
+	hover := ui.NewSignal(false)
+	b.OnHover(hover.Set).Style(style.Background(style.RGB(255, 255, 255)), style.Hover(style.Background(style.RGB(240, 246, 242))),
+		style.Pressed(style.Scale(.95)), ui.Animate(&ui.Transition{Animation: ui.Snappy, Pose: true, Colors: true}))
+	label := func() string {
+		switch {
+		case playing() && hover.Get():
+			return "暂停播放"
+		case playing():
+			return "正在播放"
+		case ours():
+			return "继续播放"
+		default:
+			return "播放"
+		}
 	}
 	b.Label(label)
+
 	b.Children(func() {
-		if playing && !b.Hovered() {
-			ui.Box(c).Size(14, 13).Draw(func(p *ui.Painter, r ui.Rect) {
-				p.AnimationFrame()
+		ui.Show(func() bool { return playing() && !hover.Get() }, func() {
+			ui.Box().Style(style.Width(14), style.Height(13)).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.RepaintNext()
 				t := float64(p.Now().UnixMilli()) / 260
 				for i := 0; i < 4; i++ {
 					hgt := float32(3 + 8*(0.5+0.5*math.Sin(t+float64(i)*1.7)))
 					p.Fill(ui.Rect{X: r.X + float32(i)*3.5, Y: r.Y + r.H - hgt, W: 2, H: hgt}, ink, 1)
 				}
 			})
-		} else {
-			icon := iconPlay
-			if playing || ours {
-				icon = iconPause
-			}
-			ui.Icon(c, icon).Size(14, 14).TextColor(ink)
-		}
-		ui.Text(c, label).FontSize(14).FontWeight(600).TextColor(ink)
+		}, func() {
+			ui.Dynamic(func() {
+				icon := iconPlay
+				if playing() || ours() {
+					icon = iconPause
+				}
+				ui.Icon(icon).Style(style.Width(14), style.Height(14), style.TextColor(ink))
+			})
+		})
+		ui.Text(label).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(ink))
 	})
-	if b.Clicked() {
-		if ours {
+	b.OnClick(func() {
+		if ours() {
 			if p := h.host.Player(); p != nil {
 				p.TogglePlay()
 			}
 		} else {
 			h.play(songs, 0)
 		}
-	}
+	})
 }
 
 // dailyPicks lists the day's first songs beside the words on wide pages.
-func (h *Home) dailyPicks(c *ui.Context, songs []pluginapi.Track) {
+func (h *Home) dailyPicks(songs []pluginapi.Track) {
 	cur := h.currentTrack()
-	ui.Column(c.Key("qq-daily-picks")).Width(236).Shrink(0).Gap(2).Children(func() {
+	ui.Column().Key("qq-daily-picks").Style(style.Width(236), style.NoShrink(true), style.Gap(2)).Children(func() {
 		for i := range min(3, len(songs)) {
 			i := i
 			tr := songs[i]
 			current := cur != nil && cur.ID == tr.ID
-			row := ui.ButtonBase(c.Key(strconv.FormatInt(tr.ID, 10))).Height(46).Gap(12).Padding(4, 10).Radius(12).AlignItems(ui.Center).FocusRing(false).Label(tr.Name)
-			if row.Hovered() {
-				row.Background(ui.RGBA(255, 255, 255, 0.10))
-			}
+			row := ui.ButtonBase().Key(strconv.FormatInt(tr.ID, 10)).Style(style.Height(46), style.Gap(12), style.Padding(4, 10), style.Radius(12), style.Align(style.Center)).FocusRing(false).Label(tr.Name)
+			row.Style(style.Hover(style.Background(style.RGBA(255, 255, 255, 0.10))))
 			row.Children(func() {
-				ui.Box(c).Width(18).Center().Children(func() {
+				ui.Box().Style(style.Width(18), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 					if current {
-						ui.Icon(c, iconPause).Size(11, 11).TextColor(ui.RGBA(255, 255, 255, 0.9))
+						ui.Icon(iconPause).Style(style.Width(11), style.Height(11), style.TextColor(style.RGBA(255, 255, 255, 0.9)))
 					} else {
-						ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).FontWeight(700).TextColor(ui.RGBA(255, 255, 255, 0.45))
+						ui.Textf("%02d", i+1).Style(style.FontSize(12), style.FontWeight(700), style.TextColor(style.RGBA(255, 255, 255, 0.45)))
 					}
 				})
-				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, tr.Name).FontSize(13).FontWeight(600).MaxLines(1).TextColor(ui.RGBA(255, 255, 255, 1))
-					ui.Text(c, tr.ArtistNames()).FontSize(11.5).MaxLines(1).TextColor(ui.RGBA(255, 255, 255, 0.6))
+				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(1)).Children(func() {
+					ui.Text(tr.Name).Style(style.FontSize(13), style.FontWeight(600), style.MaxLines(1), style.TextColor(style.RGBA(255, 255, 255, 1)))
+					ui.Text(tr.ArtistNames()).Style(style.FontSize(11.5), style.MaxLines(1), style.TextColor(style.RGBA(255, 255, 255, 0.6)))
 				})
 			})
-			if row.Clicked() {
+			row.OnClick(func() {
 				if current {
 					if p := h.host.Player(); p != nil {
 						p.TogglePlay()
@@ -502,7 +587,7 @@ func (h *Home) dailyPicks(c *ui.Context, songs []pluginapi.Track) {
 				} else {
 					h.play(songs, i)
 				}
-			}
+			})
 		}
 	})
 }
@@ -519,45 +604,55 @@ func dailyRecordOut(out float32) float32 { return 30 + 46*out }
 
 // dailyStack is the day's first cover, as a sleeve with its record out as
 // far as out, the two covers after it behind, fanned under the pointer.
-func (h *Home) dailyStack(c *ui.Context, songs []pluginapi.Track, fanned bool, out float32, spinning bool) {
+func (h *Home) dailyStack(songs []pluginapi.Track, fanned func() bool, out func() float32, spinning func() bool) {
 	spring := ui.Animation{Spring: ui.SpringOptions{Duration: 600 * time.Millisecond, Bounce: 0.3}}
-	ui.Box(c.Key("qq-daily-stack")).Size(dailyStackWidth, dailySleeveSize).Shrink(0).Children(func() {
+	ui.Box().Key("qq-daily-stack").Style(style.Width(dailyStackWidth), style.Height(dailySleeveSize), style.NoShrink(true)).Children(func() {
 		for i := min(2, len(songs)-1); i >= 1; i-- {
 			size := float32(dailySleeveSize - 18*i)
-			pose := ui.Pose{Rotate: -5 * float32(i), Y: 2}
-			if fanned {
-				pose = ui.Pose{Rotate: -9 * float32(i), X: -10 * float32(i), Y: -2}
+			pose := func() style.Transform {
+				if fanned() {
+					return style.Transform{Rotate: -9 * float32(i), X: -10 * float32(i), Y: -2}
+				}
+				return style.Transform{Rotate: -5 * float32(i), Y: 2}
 			}
-			cov := ui.Box(c.Key(strconv.Itoa(i))).Absolute().Left(float32(dailySleeveLeft)-30*float32(i)).Top((dailySleeveSize-size)/2).Size(size, size).Radius(10).
-				Opacity(1-0.12*float32(i)).Shadow(0, 10, 22, -6, ui.RGBA(0, 0, 0, 0.45))
-			cov.AnimatePose(pose, spring)
-			cov.Children(func() { h.coverAtSize(c, songs[i].Album.PicURL, size, 10) })
+			cov := ui.Box().Key(strconv.Itoa(i)).Style(style.Position(style.Absolute), style.Left(float32(dailySleeveLeft)-30*float32(i)), style.Top((dailySleeveSize-size)/2), style.Width(size), style.Height(size), style.Radius(10), style.Opacity(1-0.12*float32(i)), style.Shadow(style.BoxShadow{X: 0, Y: 10, Blur: 22, Spread: -6, Color: style.RGBA(0, 0, 0, 0.45)}))
+			cov.Style(style.Pose(pose), ui.Animate(&ui.Transition{Animation: spring, Pose: true}))
+			cov.Children(func() { h.coverAtSize(songs[i].Album.PicURL, size, 10) })
 		}
 		mid := float32(dailySleeveLeft + dailySleeveSize/2)
-		ui.Box(c.Key("qq-daily-record")).Absolute().Left(mid+dailyRecordOut(out)-dailyRecordSize/2).Top((dailySleeveSize-dailyRecordSize)/2).
-			Size(dailyRecordSize, dailyRecordSize).Radius(dailyRecordSize/2).Shadow(0, 8, 20, -4, ui.RGBA(0, 0, 0, 0.5)).
-			Draw(func(p *ui.Painter, r ui.Rect) {
-				angle := float32(0)
-				if spinning {
-					angle = float32(float64(p.Now().UnixMilli()%360000) * 0.1)
-					p.AnimationFrame()
-				}
-				drawDailyRecord(p, r, h.coverBitmap(songs[0].Album.PicURL), angle)
+		record := ui.Box().Key("qq-daily-record").Style(style.Position(style.Absolute), style.Left(func() float32 { return mid + dailyRecordOut(out()) - dailyRecordSize/2 }), style.Top((dailySleeveSize-dailyRecordSize)/2), style.Width(dailyRecordSize), style.Height(dailyRecordSize), style.Radius(dailyRecordSize/2), style.Shadow(style.BoxShadow{X: 0, Y: 8, Blur: 20, Spread: -4, Color: style.RGBA(0, 0, 0, 0.5)}))
+		recordArt := pluginapi.ArtworkView(h.host, songs[0].Album.PicURL, 240, record)
+		record.Children(func() {
+			type vinyl struct {
+				cover *ui.Bitmap
+				spins bool
+			}
+			ui.DynamicOn(func() vinyl { return vinyl{recordArt(), spinning()} }, func(state vinyl) {
+				ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+					angle := float32(0)
+					if state.spins {
+						angle = float32(float64(p.Now().UnixMilli()%360000) * 0.1)
+						p.RepaintNext()
+					}
+					drawDailyRecord(p, r, state.cover, angle)
+				})
 			})
-		sleeve := ui.Box(c.Key("qq-daily-sleeve")).Absolute().Left(dailySleeveLeft).Top(0).Size(dailySleeveSize, dailySleeveSize).Radius(12).
-			Shadow(0, 16, 30, -8, ui.RGBA(0, 0, 0, 0.5))
-		sleevePose := ui.Pose{}
-		if fanned {
-			sleevePose = ui.Pose{Rotate: -2, Y: -3}
+		})
+		sleeve := ui.Box().Key("qq-daily-sleeve").Style(style.Position(style.Absolute), style.Left(dailySleeveLeft), style.Top(0), style.Width(dailySleeveSize), style.Height(dailySleeveSize), style.Radius(12), style.Shadow(style.BoxShadow{X: 0, Y: 16, Blur: 30, Spread: -8, Color: style.RGBA(0, 0, 0, 0.5)}))
+		sleevePose := func() style.Transform {
+			if fanned() {
+				return style.Transform{Rotate: -2, Y: -3}
+			}
+			return style.Transform{}
 		}
-		sleeve.AnimatePose(sleevePose, spring)
+		sleeve.Style(style.Pose(sleevePose), ui.Animate(&ui.Transition{Animation: spring, Pose: true}))
 		sleeve.Children(func() {
-			h.coverAtSize(c, songs[0].Album.PicURL, dailySleeveSize, 12)
-			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(12).PassThrough().Border(1, ui.RGBA(255, 255, 255, 0.14)).
-				LinearGradient(ui.LinearGradient{Angle: 145, Stops: []ui.GradientStop{
-					{Color: ui.RGBA(255, 255, 255, 0.22), At: 0}, {Color: ui.RGBA(255, 255, 255, 0), At: 0.42},
-					{Color: ui.RGBA(0, 0, 0, 0), At: 0.7}, {Color: ui.RGBA(0, 0, 0, 0.18), At: 1},
-				}})
+			h.coverAtSize(songs[0].Album.PicURL, dailySleeveSize, 12)
+			ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Radius(12), style.BorderWidth(1), style.BorderColor(style.RGBA(255, 255, 255, 0.14)), ui.GradientFill(ui.LinearGradient{Angle: 145, Stops: []ui.GradientStop{
+				{Color: style.RGBA(255, 255, 255, 0.22), At: 0}, {Color: style.RGBA(255, 255, 255, 0), At: 0.42},
+				{Color: style.RGBA(0, 0, 0, 0), At: 0.7}, {Color: style.RGBA(0, 0, 0, 0.18), At: 1},
+			}})).PassThrough(true)
+
 		})
 	})
 }
@@ -566,53 +661,53 @@ func (h *Home) dailyStack(c *ui.Context, songs []pluginapi.Track, fanned bool, o
 func drawDailyRecord(p *ui.Painter, r ui.Rect, bmp *ui.Bitmap, angle float32) {
 	d := r.W
 	cx, cy := r.X+d/2, r.Y+d/2
-	p.Fill(r, ui.RGBA(16, 17, 19, 1), d/2)
+	p.Fill(r, style.RGBA(16, 17, 19, 1), d/2)
 	for i, rr := 0, d*0.21; rr < d*0.48; i, rr = i+1, rr+2.2 {
 		a := float32(0.035)
 		if i%3 == 0 {
 			a = 0.07
 		}
-		p.Stroke(ui.Rect{X: cx - rr, Y: cy - rr, W: 2 * rr, H: 2 * rr}, ui.RGBA(255, 255, 255, a), rr, 0.7)
+		p.Border(ui.Rect{X: cx - rr, Y: cy - rr, W: 2 * rr, H: 2 * rr}, style.RGBA(255, 255, 255, a), 0.7, rr)
 	}
 	p.FillConicGradient(r, ui.ConicGradient{Angle: 20, Stops: []ui.GradientStop{
-		{Color: ui.RGBA(255, 255, 255, 0), At: 0}, {Color: ui.RGBA(255, 255, 255, 0.13), At: 0.08}, {Color: ui.RGBA(255, 255, 255, 0), At: 0.2},
-		{Color: ui.RGBA(255, 255, 255, 0), At: 0.5}, {Color: ui.RGBA(255, 255, 255, 0.13), At: 0.58}, {Color: ui.RGBA(255, 255, 255, 0), At: 0.7},
-		{Color: ui.RGBA(255, 255, 255, 0), At: 1},
+		{Color: style.RGBA(255, 255, 255, 0), At: 0}, {Color: style.RGBA(255, 255, 255, 0.13), At: 0.08}, {Color: style.RGBA(255, 255, 255, 0), At: 0.2},
+		{Color: style.RGBA(255, 255, 255, 0), At: 0.5}, {Color: style.RGBA(255, 255, 255, 0.13), At: 0.58}, {Color: style.RGBA(255, 255, 255, 0), At: 0.7},
+		{Color: style.RGBA(255, 255, 255, 0), At: 1},
 	}}, d/2)
-	p.Stroke(r, ui.RGBA(255, 255, 255, 0.1), d/2, 1)
+	p.Border(r, style.RGBA(255, 255, 255, 0.1), 1, d/2)
 	lr := d * 0.18
 	label := ui.Rect{X: cx - lr, Y: cy - lr, W: 2 * lr, H: 2 * lr}
-	p.Fill(label, ui.Hex("#30a46c"), lr)
+	p.Fill(label, style.Hex("#30a46c"), lr)
 	if bmp != nil {
 		p.Clip(label, lr, func() {
-			p.Transform(ui.Rotation(angle), cx, cy, func() { p.Image(bmp, label, ui.Cover) })
+			p.Transform(ui.Rotation(angle).Around(cx, cy), func() { p.Image(bmp, label, ui.Cover) })
 		})
 	} else {
-		p.Transform(ui.Rotation(angle), cx, cy, func() {
-			p.Line(cx-lr*0.7, cy, cx+lr*0.7, cy, 1.5, ui.RGBA(255, 255, 255, 0.35))
+		p.Transform(ui.Rotation(angle).Around(cx, cy), func() {
+			p.Line(cx-lr*0.7, cy, cx+lr*0.7, cy, 1.5, style.RGBA(255, 255, 255, 0.35))
 		})
 	}
 
-	p.Stroke(label, ui.RGBA(0, 0, 0, 0.35), lr, 1.5)
-	p.Fill(ui.Rect{X: cx - 2.5, Y: cy - 2.5, W: 5, H: 5}, ui.RGBA(24, 26, 28, 1), 2.5)
+	p.Border(label, style.RGBA(0, 0, 0, 0.35), 1.5, lr)
+	p.Fill(ui.Rect{X: cx - 2.5, Y: cy - 2.5, W: 5, H: 5}, style.RGBA(24, 26, 28, 1), 2.5)
 }
 
 // drawDailyBackdrop paints the day's colours, its cover blurred through them,
 // and the record turning at cx.
-func drawDailyBackdrop(p *ui.Painter, r ui.Rect, blurred *ui.Bitmap, deep, rich, glow ui.Color, cx, angle, sweep float32) {
+func drawDailyBackdrop(p *ui.Painter, r ui.Rect, blurred *ui.Bitmap, deep, rich, glow style.Color, cx, angle, sweep float32) {
 	cy := r.Y + r.H/2
 	p.Clip(r, 24, func() {
 		p.FillGradient(r, ui.LinearGradient{Angle: 100, Oklab: true, Stops: []ui.GradientStop{
 			{Color: deep, At: 0.1}, {Color: rich, At: 0.85}, {Color: rich.Mix(deep, 0.3), At: 1},
 		}}, 0)
 		if blurred != nil {
-			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: ui.RGBA(255, 255, 255, 0.28)})
+			p.ImageRegion(blurred, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: style.RGBA(255, 255, 255, 0.28)})
 		}
 		p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
 			{Color: deep.Alpha(0.85), At: 0}, {Color: deep.Alpha(0), At: 0.6},
 		}}, 0)
 		p.Shadow(ui.Rect{X: cx - 60, Y: cy - 60, W: 120, H: 120}, 60, 0, 0, 140, 30, glow.Alpha(0.32))
-		p.Shadow(ui.Rect{X: r.X + r.W*0.3, Y: r.Y - 80, W: r.W * 0.4, H: 40}, 20, 0, 0, 120, 0, ui.RGBA(255, 255, 255, 0.08))
+		p.Shadow(ui.Rect{X: r.X + r.W*0.3, Y: r.Y - 80, W: r.W * 0.4, H: 40}, 20, 0, 0, 120, 0, style.RGBA(255, 255, 255, 0.08))
 		const gap = 18
 		off := float32(math.Round(float64(angle/360*gap*p.Scale()))) / p.Scale()
 		for rr := float32(dailyRecordSize/2+6) + off; rr < r.W; rr += gap {
@@ -621,48 +716,49 @@ func drawDailyBackdrop(p *ui.Painter, r ui.Rect, blurred *ui.Bitmap, deep, rich,
 				break
 			}
 			a *= min(1, (rr-dailyRecordSize/2-6)/gap)
-			p.Stroke(ui.Rect{X: cx - rr, Y: cy - rr, W: 2 * rr, H: 2 * rr}, ui.RGBA(255, 255, 255, a), rr, 1)
+			p.Border(ui.Rect{X: cx - rr, Y: cy - rr, W: 2 * rr, H: 2 * rr}, style.RGBA(255, 255, 255, a), 1, rr)
 		}
 		if sweep > 0 && sweep < 1 {
 			at := -0.25 + 1.5*sweep
 			p.FillGradient(r, ui.LinearGradient{Angle: 110, Stops: []ui.GradientStop{
-				{Color: ui.RGBA(255, 255, 255, 0), At: clamp01(at - 0.12)},
-				{Color: ui.RGBA(255, 255, 255, 0.13*(1-sweep*0.5)), At: clamp01(at)},
-				{Color: ui.RGBA(255, 255, 255, 0), At: clamp01(at + 0.12)},
+				{Color: style.RGBA(255, 255, 255, 0), At: clamp01(at - 0.12)},
+				{Color: style.RGBA(255, 255, 255, 0.13*(1-sweep*0.5)), At: clamp01(at)},
+				{Color: style.RGBA(255, 255, 255, 0), At: clamp01(at + 0.12)},
 			}}, 0)
 		}
 	})
-	p.Stroke(r, ui.RGBA(255, 255, 255, 0.1), 24, 1)
+	p.Border(r, style.RGBA(255, 255, 255, 0.1), 1, 24)
 }
 
-func (h *Home) section(c *ui.Context, title string, cards []pluginapi.Playlist, open func(int64)) {
-	ui.Text(c, title).FontSize(19).FontWeight(700).LetterSpacing(-0.3).Margin(34, 0, 14, 0)
+func (h *Home) section(title string, cards []pluginapi.Playlist, open func(int64)) {
+	c := ui.Current()
+	ui.Text(title).Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3), style.Margin(34, 0, 14, 0))
 	if len(cards) == 0 {
-		ui.Text(c, "暂无内容").FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Text("暂无内容").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		return
 	}
-	cols := h.columns(c, 168)
+	cols := h.columns(168)
 	n := len(cards)
-	w, _ := c.Size()
+	w := c.Size().Get().Width
 	inner := w - 232 - 80
 	cardW := (inner - float32(20*(cols-1))) / float32(cols)
-	ui.Grid(c).Columns(cols).GapX(20).GapY(24).Children(func() {
+	ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.GapX(20), style.GapY(24)).Children(func() {
 		for i := 0; i < n; i++ {
-			h.playlistCard(c, cards[i], cardW, open)
+			h.playlistCard(cards[i], cardW, open)
 		}
 	})
 }
 
-func (h *Home) dailyPage(c *ui.Context) {
+func (h *Home) dailyPage() {
 	if h.homeLoading && len(h.daily) == 0 {
-		h.platformTrackSkeleton(c, TrackView{})
+		h.platformTrackSkeleton(TrackView{})
 		return
 	}
 	if len(h.daily) == 0 {
-		h.message(c, "暂时没有推荐", h.loadHome)
+		h.message("暂时没有推荐", h.loadHome)
 		return
 	}
-	h.renderTracks(c, staticTracks(h.daily), TrackView{
+	h.renderTracks(staticTracks(h.daily), TrackView{
 		Title: "每日歌曲推荐", Sub: "每日推荐",
 		OnPlay: func(i int) { h.play(h.daily, i) },
 
@@ -672,72 +768,73 @@ func (h *Home) dailyPage(c *ui.Context) {
 	})
 }
 
-func (h *Home) dailyHeader(c *ui.Context) {
-	t := c.Theme()
+func (h *Home) dailyHeader() {
 	now := time.Now()
 	url := ""
 	if len(h.daily) > 0 {
 		url = h.daily[0].Album.PicURL
 	}
-	deep, rich := ui.RGBA(26, 28, 32, 1), ui.RGBA(48, 52, 58, 1)
-	if d, r, _, ok := h.artworkColors(url); ok {
-		deep, rich = d, r
-	}
-	blur := h.artworkBackdrop(url)
-	ui.Row(c).Gap(28).AlignItems(ui.Center).Padding(0, 0, 26, 0).Children(func() {
-		art := ui.Box(c.Key("qq-daily-art")).Size(212, 212).Radius(14)
-		art.Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Clip(r, 14, func() {
-				p.FillGradient(r, ui.LinearGradient{Angle: 160, Oklab: true, Stops: []ui.GradientStop{
-					{Color: rich, At: 0}, {Color: deep, At: 1},
-				}}, 0)
-				if blur != nil {
-					p.ImageRegion(blur, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: ui.RGBA(255, 255, 255, 0.18)})
-				}
-				p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
-					{Color: deep.Alpha(0), At: 0.3}, {Color: deep.Alpha(0.55), At: 1},
-				}}, 0)
-			})
-		})
+	ui.Row().Style(style.Gap(28), style.Align(style.Center), style.Padding(0, 0, 26, 0)).Children(func() {
+		art := ui.Box().Key("qq-daily-art").Style(style.Width(212), style.Height(212), style.Radius(14))
+		read := pluginapi.DecodedArtworkView(h.host, url, 240, true, art)
 		art.Children(func() {
-			ui.Column(c).Absolute().Left(18).Bottom(14).Gap(0).Children(func() {
-				ui.Text(c, strconv.Itoa(now.Day())).FontSize(72).FontWeight(300).LetterSpacing(-2).
-					TextColor(ui.RGBA(255, 255, 255, 1)).LineHeight(1)
-				ui.Text(c, strconv.Itoa(int(now.Month()))+"月 · "+weekday(now)).FontSize(11).FontWeight(600).
-					TextColor(ui.RGBA(255, 255, 255, 0.82))
+			ui.DynamicOn(read, func(art pluginapi.DecodedArtwork) {
+				deep, rich := style.RGB(26, 28, 32), style.RGB(48, 52, 58)
+				var blur *ui.Bitmap
+				if art != nil && !art.Failed() {
+					deep, rich, _, _ = artworkColors(art)
+					blur = art.Blurred()
+				}
+				ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).PassThrough(true).Draw(func(p *ui.Painter, r ui.Rect) {
+					p.Clip(r, 14, func() {
+						p.FillGradient(r, ui.LinearGradient{Angle: 160, Oklab: true, Stops: []ui.GradientStop{
+							{Color: rich, At: 0}, {Color: deep, At: 1},
+						}}, 0)
+						if blur != nil {
+							p.ImageRegion(blur, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: style.RGBA(255, 255, 255, 0.18)})
+						}
+						p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
+							{Color: deep.Alpha(0), At: 0.3}, {Color: deep.Alpha(0.55), At: 1},
+						}}, 0)
+					})
+				})
+			})
+			ui.Column().Style(style.Position(style.Absolute), style.Left(18), style.Bottom(14), style.Gap(0)).Children(func() {
+				ui.Text(strconv.Itoa(now.Day())).Style(style.FontSize(72), style.FontWeight(300), style.LetterSpacing(-2), style.TextColor(style.RGBA(255, 255, 255, 1)), style.LineHeight(1))
+				ui.Text(strconv.Itoa(int(now.Month()))+"月 · "+weekday(now)).Style(style.FontSize(11), style.FontWeight(600), style.TextColor(style.RGBA(255, 255, 255, 0.82)))
 			})
 		})
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Text(c, "每日推荐").FontSize(12).FontWeight(600).TextColor(t.Accent)
-			ui.Text(c, "每日歌曲推荐").FontSize(30).FontWeight(800).LetterSpacing(-0.6)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Text("每日推荐").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Accent))
+			ui.Text("每日歌曲推荐").Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6))
 			blurb := "登录 QQ 音乐查看每日推荐"
 			if h.state.Profile() != nil {
 				blurb = "根据你的音乐口味生成"
 			}
-			ui.Text(c, strconv.Itoa(len(h.daily))+" 首 · "+blurb).FontSize(13).TextColor(t.TextMuted)
-			ui.Row(c).Gap(10).Margin(8, 0, 0, 0).Children(func() {
-				if actionPill(c, "qq-daily-play", iconPlay, "播放全部", true).Clicked() {
+			ui.Text(strconv.Itoa(len(h.daily))+" 首 · "+blurb).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+			ui.Row().Style(style.Gap(10), style.Margin(8, 0, 0, 0)).Children(func() {
+				actionPill("qq-daily-play", iconPlay, "播放全部", true).OnClick(func() {
 					h.play(h.daily, 0)
-				}
-				if actionPill(c, "qq-daily-shuffle", iconShuffle, "随机播放", false).Clicked() {
+				})
+				actionPill("qq-daily-shuffle", iconShuffle, "随机播放", false).OnClick(func() {
 					h.shuffle(h.daily)
-				}
+				})
 			})
 		})
 	})
 }
 
-func (h *Home) fmPage(c *ui.Context) {
+func (h *Home) fmPage() {
 	if h.state.Profile() == nil {
-		h.loginPrompt(c)
+		h.loginPrompt()
 		return
 	}
-	h.pageList(c, "qq-fm", h.listState(), 2, func(i int) {
+	h.pageList("qq-fm", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.heading(c, "电台", "无尽推荐")
+			h.heading("电台", "无尽推荐")
 			return
 		}
-		h.fmCard(c)
+		h.fmCard()
 	})
 }
 
@@ -746,112 +843,138 @@ const fmRadio = "fm:" + backend.FMDefault
 var loadPersonalFM = backend.PersonalFM
 
 // fmCard is the radio: what plays, large, with its own controls.
-func (h *Home) fmCard(c *ui.Context) {
-	p := h.host.Player()
-	onFM := p != nil && p.Radio() == fmRadio
-	var tr *pluginapi.Track
-	if onFM {
-		tr = h.currentTrack()
-	}
-	deep, rich := ui.Hex("#12352b"), ui.Hex("#1e5a45")
-	var blur *ui.Bitmap
-	if tr != nil {
-		if d, r, _, ok := h.artworkColors(tr.Album.PicURL); ok {
-			deep, rich = d, r
+func (h *Home) fmCard() {
+	playback := h.host.Playback()
+	track := func() *pluginapi.Track {
+		if playback != nil && playback.Radio() == fmRadio {
+			return playback.Current()
 		}
-		blur = h.artworkBackdrop(tr.Album.PicURL)
+		return nil
 	}
-	white := ui.RGBA(255, 255, 255, 1)
-	card := ui.Row(c.Key("qq-fm-card")).Height(320).Radius(24).Padding(36, 40).Gap(40).AlignItems(ui.Center).TextColor(white)
-	card.Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Clip(r, 24, func() {
-			p.FillGradient(r, ui.LinearGradient{Angle: 115, Oklab: true, Stops: []ui.GradientStop{
-				{Color: deep, At: 0}, {Color: rich, At: 1},
-			}}, 0)
-			if blur != nil {
-				p.ImageRegion(blur, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: ui.RGBA(255, 255, 255, 0.22)})
-			}
-			p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
-				{Color: deep.Alpha(0.7), At: 0}, {Color: deep.Alpha(0), At: 0.7},
-			}}, 0)
-		})
-	})
+	ui.DynamicOn(track, h.renderFMCard)
+}
+
+func (h *Home) renderFMCard(tr *pluginapi.Track) {
+	p := h.host.Playback()
+	url := ""
+	if tr != nil {
+		url = tr.Album.PicURL
+	}
+	white := style.RGBA(255, 255, 255, 1)
+	card := ui.Row().Key("qq-fm-card").Style(style.Height(320), style.Radius(24), style.Padding(36, 40), style.Gap(40), style.Align(style.Center), style.TextColor(white))
+	read := pluginapi.DecodedArtworkView(h.host, url, 240, true, card)
 	card.Children(func() {
-		h.fmCovers(c, tr)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconRadio).Size(14, 14).TextColor(ui.RGBA(255, 255, 255, 0.75))
-				ui.Text(c, "电台 · 推荐").FontSize(12).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.75))
+		ui.DynamicOn(read, func(art pluginapi.DecodedArtwork) {
+			deep, rich := style.Hex("#12352b"), style.Hex("#1e5a45")
+			var blur *ui.Bitmap
+			if art != nil && !art.Failed() {
+				deep, rich, _, _ = artworkColors(art)
+				blur = art.Blurred()
+			}
+			ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).PassThrough(true).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Clip(r, 24, func() {
+					p.FillGradient(r, ui.LinearGradient{Angle: 115, Oklab: true, Stops: []ui.GradientStop{
+						{Color: deep, At: 0}, {Color: rich, At: 1},
+					}}, 0)
+					if blur != nil {
+						p.ImageRegion(blur, ui.Rect{W: 48, H: 48}, coverRect(r, 48, 48), ui.ImageOptions{Tint: style.RGBA(255, 255, 255, 0.22)})
+					}
+					p.FillGradient(r, ui.LinearGradient{Angle: 90, Stops: []ui.GradientStop{
+						{Color: deep.Alpha(0.7), At: 0}, {Color: deep.Alpha(0), At: 0.7},
+					}}, 0)
+				})
+			})
+		})
+		h.fmCovers(tr)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Icon(iconRadio).Style(style.Width(14), style.Height(14), style.TextColor(style.RGBA(255, 255, 255, 0.75)))
+				ui.Text("电台 · 推荐").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.RGBA(255, 255, 255, 0.75)))
 			})
 			if tr == nil {
-				ui.Text(c, "听见更多好音乐").FontSize(30).FontWeight(800).LetterSpacing(-0.6).TextColor(white)
-				ui.Text(c, "根据你的口味，一首接一首，不停推荐").FontSize(13.5).TextColor(ui.RGBA(255, 255, 255, 0.72))
-				ui.Row(c).Margin(18, 0, 0, 0).Children(func() {
-					label := "开始收听"
-					if h.fmStarting {
-						label = "正在调频…"
+				ui.Text("听见更多好音乐").Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.TextColor(white))
+				ui.Text("根据你的口味，一首接一首，不停推荐").Style(style.FontSize(13.5), style.TextColor(style.RGBA(255, 255, 255, 0.72)))
+				ui.Row().Style(style.Margin(18, 0, 0, 0)).Children(func() {
+					label := func() string {
+						h.fmStartState().Get()
+						if h.fmStarting {
+							return "正在调频…"
+						}
+						return "开始收听"
 					}
-					b := ui.ButtonBase(c.Key("qq-fm-start")).Height(40).PaddingX(20).Radius(999).Gap(8).AlignItems(ui.Center).
-						Background(white).FocusRing(false).Label(label)
+					b := ui.ButtonBase().Key("qq-fm-start").Style(style.Height(40), style.Padding(0, 20, 0, 20), style.Radius(999), style.Gap(8), style.Align(style.Center), style.Background(white)).FocusRing(false).Label(label).AccessDisabled(h.fmStartState().Get)
 					b.Children(func() {
-						ui.Icon(c, iconPlay).Size(14, 14).TextColor(ui.RGBA(18, 53, 43, 1))
-						ui.Text(c, label).FontSize(14).FontWeight(600).TextColor(ui.RGBA(18, 53, 43, 1))
+						ui.Icon(iconPlay).Style(style.Width(14), style.Height(14), style.TextColor(style.RGBA(18, 53, 43, 1)))
+						ui.Text(label).Style(style.FontSize(14), style.FontWeight(600), style.TextColor(style.RGBA(18, 53, 43, 1)))
 					})
-					if h.fmStarting {
-						b.Disabled(true)
-					}
-					if b.Clicked() {
+					b.OnClick(func() {
 						h.startFM()
-					}
+					})
 				})
 				return
 			}
-			ui.Text(c, tr.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2).TextColor(white)
-			switch {
-			case p != nil && p.Loading():
-				ui.Text(c, "正在缓冲…").FontSize(14).TextColor(ui.RGBA(255, 255, 255, 0.7)).SingleLine()
-			case p != nil && p.Err() != "":
-				ui.Text(c, p.Err()).FontSize(14).TextColor(white).SingleLine()
-			default:
-				ui.Text(c, tr.ArtistNames()).FontSize(14).TextColor(ui.RGBA(255, 255, 255, 0.72)).SingleLine()
-			}
-			ui.Row(c).Gap(14).AlignItems(ui.Center).Margin(20, 0, 0, -8).Children(func() {
+			ui.Text(tr.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2), style.TextColor(white))
+			ui.Text(func() string {
+				if p != nil {
+					if p.Loading() {
+						return "正在缓冲…"
+					}
+					if err := p.Err(); err != "" {
+						return err
+					}
+				}
+				return tr.ArtistNames()
+			}).Style(style.FontSize(14), style.SingleLine(true), style.TextColor(func() style.Color {
+				if p != nil {
+					if p.Loading() {
+						return white.Alpha(0.7)
+					}
+					if p.Err() != "" {
+						return white
+					}
+				}
+				return white.Alpha(0.72)
+			}))
+			ui.Row().Style(style.Gap(14), style.Align(style.Center), style.Margin(20, 0, 0, -8)).Children(func() {
 				liked := h.state.Liked(tr.ID)
 				likeIcon := iconHeart
 				if liked {
 					likeIcon = iconHeartFill
 				}
-				lb := ui.ButtonBase(c.Key("qq-fm-like")).Size(28, 28).Radius(999).Center().Label("喜欢")
+				lb := ui.ButtonBase().Key("qq-fm-like").Style(style.Width(28), style.Height(28), style.Radius(999), style.Align(style.Center), style.Justify(style.Center)).Label("喜欢")
 				lb.Children(func() {
-					color := ui.RGBA(255, 255, 255, 0.78)
+					color := style.RGBA(255, 255, 255, 0.78)
 					if liked {
-						color = ui.Hex("#e5484d")
+						color = style.Hex("#e5484d")
 					}
-					ui.Icon(c, likeIcon).Size(20, 20).TextColor(color)
+					ui.Icon(likeIcon).Style(style.Width(20), style.Height(20), style.TextColor(color))
 				})
-				if lb.Clicked() {
+				lb.OnClick(func() {
 					h.favorite(*tr, !liked)
-				}
-				pb := ui.ButtonBase(c.Key("qq-fm-play")).Size(56, 56).Center().Radius(999).Background(white).Label("播放/暂停")
-				pb.Children(func() {
-					icon := iconPlay
-					if p != nil && p.Playing() {
-						icon = iconPause
-					}
-					ui.Icon(c, icon).Size(22, 22).TextColor(ui.RGBA(18, 53, 43, 1))
 				})
-				if pb.Clicked() {
+				pb := ui.ButtonBase().Key("qq-fm-play").Style(style.Width(56), style.Height(56), style.Align(style.Center), style.Justify(style.Center), style.Radius(999), style.Background(white)).Label("播放/暂停")
+				pb.Children(func() {
+					ui.Icon(func() *ui.SVG {
+						if p != nil && p.Playing() {
+							return iconPause
+						}
+						return iconPlay
+					}).Style(style.Width(22), style.Height(22), style.TextColor(style.RGBA(18, 53, 43, 1)))
+				})
+				pb.OnClick(func() {
 					if p != nil {
 						p.TogglePlay()
 					}
-				}
-				nb := ui.ButtonBase(c.Key("qq-fm-next")).Size(32, 32).Radius(999).Center().Label("下一首")
-				nb.Children(func() { ui.Icon(c, iconNext).Size(20, 20).TextColor(ui.RGBA(255, 255, 255, 0.78)) })
-				if nb.Clicked() {
+				})
+				nb := ui.ButtonBase().Key("qq-fm-next").Style(style.Width(32), style.Height(32), style.Radius(999), style.Align(style.Center), style.Justify(style.Center)).Label("下一首")
+				nb.Children(func() {
+					ui.Icon(iconNext).Style(style.Width(20), style.Height(20), style.TextColor(style.RGBA(255, 255, 255, 0.78)))
+				})
+				nb.OnClick(func() {
 					if p != nil {
 						p.Next()
 					}
-				}
+				})
 			})
 		})
 	})
@@ -859,9 +982,9 @@ func (h *Home) fmCard(c *ui.Context) {
 
 // fmCovers stacks the cover playing over the next song's, which peeks out
 // behind it, tilted, as the radio's own player shows them.
-func (h *Home) fmCovers(c *ui.Context, tr *pluginapi.Track) {
+func (h *Home) fmCovers(tr *pluginapi.Track) {
 	const size = 232
-	ui.Box(c).Size(size+36, size).Shrink(0).Children(func() {
+	ui.Box().Style(style.Width(size+36), style.Height(size), style.NoShrink(true)).Children(func() {
 		p := h.host.Player()
 		var next *pluginapi.Track
 		if tr != nil && p != nil {
@@ -875,39 +998,46 @@ func (h *Home) fmCovers(c *ui.Context, tr *pluginapi.Track) {
 			}
 		}
 		if next != nil {
-			back := ui.Box(c.Key("qq-fm-next-cover")).Absolute().Top(16).Left(36).Size(size-32, size-32).Radius(14).
-				Opacity(0.55).Background(ui.RGBA(255, 255, 255, 0.12))
-			back.AnimatePose(ui.Pose{Rotate: 6, X: 14}, ui.Animation{Spring: ui.SpringOptions{Duration: 500 * time.Millisecond, Bounce: 0.2}})
-			back.Children(func() { h.coverAtSize(c, next.Album.PicURL, size-32, 14) })
+			back := ui.Box().Key("qq-fm-next-cover").Style(style.Position(style.Absolute), style.Top(16), style.Left(36), style.Width(size-32), style.Height(size-32), style.Radius(14), style.Opacity(0.55), style.Background(style.RGBA(255, 255, 255, 0.12)))
+			back.Style(style.Rotate(6), style.X(14), style.Enter(style.Rotate(0), style.X(0)), ui.Animate(&ui.Transition{Animation: ui.Animation{Spring: ui.SpringOptions{Duration: 500 * time.Millisecond, Bounce: .2}}, Pose: true}))
+			back.Children(func() { h.coverAtSize(next.Album.PicURL, size-32, 14) })
 		}
-		front := ui.Box(c.Key("qq-fm-cover")).Absolute().Top(0).Left(0).Size(size, size).Radius(16)
+		front := ui.Box().Key("qq-fm-cover").Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Width(size), style.Height(size), style.Radius(16))
 		if tr == nil {
-			front.Center().Children(func() {
-				ui.Icon(c, iconRadio).Size(64, 64).TextColor(ui.RGBA(255, 255, 255, 0.85))
+			front.Style(style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+				ui.Icon(iconRadio).Style(style.Width(64), style.Height(64), style.TextColor(style.RGBA(255, 255, 255, 0.85)))
 			})
 			return
 		}
-		front.Children(func() { h.coverAtSize(c, tr.Album.PicURL, size, 16) })
+		front.Children(func() { h.coverAtSize(tr.Album.PicURL, size, 16) })
 	})
 }
 
 // startFM loads the first songs of the personal radio and starts it; the
 // radio then keeps queueing more as it plays.
+func (h *Home) fmStartState() *ui.Signal[bool] {
+	if h.fmStatus == nil {
+		h.fmStatus = ui.NewSignal(h.fmStarting)
+	}
+	return h.fmStatus
+}
+func (h *Home) setFMStarting(starting bool) {
+	h.fmStarting = starting
+	h.fmStartState().Set(starting)
+}
 func (h *Home) startFM() {
 	ctx := h.scope
 	p := h.host.Player()
 	if p == nil || h.fmStarting {
 		return
 	}
-	h.fmStarting = true
-	h.host.Invalidate()
+	h.setFMStarting(true)
 	go func() {
 		list, err := loadPersonalFM(ctx, backend.FMDefault)
 		h.postResult(ctx, func() {
-			h.fmStarting = false
+			h.setFMStarting(false)
 			if err != nil || len(list) == 0 {
 				h.host.Toast("电台暂不可用，请稍后再试")
-				h.host.Invalidate()
 				return
 			}
 			first := tracks(list)
@@ -921,113 +1051,107 @@ func (h *Home) startFM() {
 					})
 				}()
 			})
-			h.host.Invalidate()
 		})
 	}()
 }
 
-func (h *Home) chartsPage(c *ui.Context) {
+func (h *Home) chartsPage() {
 	if h.homeLoading && len(h.charts) == 0 {
-		h.platformCardsSkeleton(c, CardView{})
+		h.platformCardsSkeleton(CardView{})
 		return
 	}
 	if len(h.charts) == 0 {
-		h.message(c, "暂无排行榜", h.loadHome)
+		h.message("暂无排行榜", h.loadHome)
 		return
 	}
 	official := h.charts[:min(4, len(h.charts))]
 	rest := h.charts[len(official):]
-	var rows []func(*ui.Context)
-	rows = append(rows, func(c *ui.Context) {
-		h.heading(c, "排行榜", "每日更新")
+	var rows []func()
+	rows = append(rows, func() {
+		h.heading("排行榜", "每日更新")
 	})
-	rows = append(rows, func(c *ui.Context) {
-		cols := min(4, max(2, h.columns(c, 260)))
-		ui.Grid(c).Columns(cols).Gap(20).Children(func() {
+	rows = append(rows, func() {
+		cols := min(4, max(2, h.columns(260)))
+		ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.Gap(20)).Children(func() {
 			for _, pl := range official {
-				h.chartCard(c, pl)
+				h.chartCard(pl)
 			}
 		})
 	})
 	if len(rest) > 0 {
-		rows = append(rows, func(c *ui.Context) {
-			h.section(c, "全部榜单", rest, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
+		rows = append(rows, func() {
+			h.section("全部榜单", rest, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
 		})
 	}
-	h.pageList(c, "qq-charts", h.listState(), len(rows), func(i int) { rows[i](c) })
+	h.pageList("qq-charts", h.listState(), len(rows), func(i int) { rows[i]() })
 }
 
 // chartCard is a ranking: its cover beside the songs leading it.
-func (h *Home) chartCard(c *ui.Context, pl pluginapi.Playlist) {
-	t := c.Theme()
-	b := ui.ButtonBase(c.Key("qq-chart-" + strconv.FormatInt(pl.ID, 10))).Gap(14).Padding(12).Radius(14).AlignItems(ui.Center).FocusRing(false).Label(pl.Name)
-	bg := t.Text.Alpha(0.03)
-	if b.Hovered() {
-		bg = t.Text.Alpha(0.06)
-	}
-	b.Background(bg)
+func (h *Home) chartCard(pl pluginapi.Playlist) {
+	b := ui.ButtonBase().Key("qq-chart-"+strconv.FormatInt(pl.ID, 10)).Style(style.Gap(14), style.Padding(12), style.Radius(14), style.Align(style.Center)).FocusRing(false).Label(pl.Name)
+	b.Style(style.Background(h.pal.text.Alpha(.03)), style.Hover(style.Background(h.pal.text.Alpha(.06))))
 	b.Children(func() {
-		h.coverAtSize(c, playlistCover(pl), 84, 9)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(5).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, pl.Name).FontSize(14).FontWeight(700).SingleLine()
-				ui.Text(c, pl.UpdateFreq).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		h.coverAtSize(playlistCover(pl), 84, 9)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(5)).Children(func() {
+			ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
+				ui.Text(pl.Name).Style(style.FontSize(14), style.FontWeight(700), style.SingleLine(true))
+				ui.Text(pl.UpdateFreq).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
 			})
 			for i, line := range pl.Preview {
-				ui.Row(c).Gap(7).Children(func() {
-					ui.Text(c, strconv.Itoa(i+1)).FontSize(12).FontWeight(700).Width(10).TextColor(t.TextMuted)
-					ui.RichText(c,
-						ui.Span{Text: line.First, Weight: 500},
-						ui.Span{Text: "  " + line.Second, Color: t.TextMuted},
-					).FontSize(12).SingleLine().Shrink(1).MinWidth(0)
+				ui.Row().Style(style.Gap(7)).Children(func() {
+					ui.Text(strconv.Itoa(i+1)).Style(style.FontSize(12), style.FontWeight(700), style.Width(10), style.TextColor(style.Palette.TextMuted))
+					ui.RichText(func() {
+						ui.Text(line.First).Style(style.FontWeight(500))
+						ui.Text("  " + line.Second).Style(style.TextColor(style.Palette.TextMuted))
+					}).Style(style.FontSize(12), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
 				})
 			}
 		})
 	})
-	if b.Clicked() {
+	b.OnClick(func() {
 		h.Open(Route{Page: PagePlaylist, ID: pl.ID})
-	}
+	})
 }
 
-func (h *Home) likedPage(c *ui.Context) {
+func (h *Home) likedPage() {
 	if h.state.Profile() == nil {
-		h.loginPrompt(c)
+		h.loginPrompt()
 		return
 	}
 	if h.route.Page == PageLikedAlbums {
 		if !h.likedAlbumsLoaded {
-			h.likedEmpty(c, "正在加载收藏专辑…")
+			h.likedEmpty("正在加载收藏专辑…")
 			h.loadLikedAlbums()
 			return
 		}
 		if len(h.likedAlbums) == 0 {
-			h.likedEmpty(c, "暂无收藏专辑")
+			h.likedEmpty("暂无收藏专辑")
 			return
 		}
-		h.renderCards(c, staticCards(h.likedAlbums), CardView{
+		h.renderCards(staticCards(h.likedAlbums), CardView{
 			Title: "我喜欢", Count: len(h.likedAlbums), NoPlay: true,
 			Header: h.likedHeader,
 			OnOpen: func(id int64) { h.Open(Route{Page: PageAlbum, ID: id}) },
-			Footer: func(c *ui.Context) {
-				h.moreFooter(c, h.likedAlbumsMore, h.likedAlbumsBusy, h.moreLikedAlbums)
+			Footer: func() {
+				h.moreFooter(h.likedAlbumsMore, h.likedAlbumsBusy, h.moreLikedAlbums)
 			},
 		})
 		return
 	}
 	if !h.likedLoaded {
-		h.likedEmpty(c, "正在加载喜欢的歌曲…")
+		h.likedEmpty("正在加载喜欢的歌曲…")
 		h.loadLiked()
 		return
 	}
 	if h.likedErr != "" && len(h.liked) == 0 {
-		h.likedRetry(c, h.likedErr)
+		h.likedRetry(h.likedErr)
 		return
 	}
 	if len(h.liked) == 0 {
-		h.likedEmpty(c, "还没有喜欢的歌曲")
+		h.likedEmpty("还没有喜欢的歌曲")
 		return
 	}
-	h.renderTracks(c, staticTracks(h.liked), TrackView{
+	h.renderTracks(staticTracks(h.liked), TrackView{
 		Title:  "我喜欢",
 		OnPlay: func(i int) { h.play(h.liked, i) },
 
@@ -1037,8 +1161,7 @@ func (h *Home) likedPage(c *ui.Context) {
 	})
 }
 
-func (h *Home) likedHeader(c *ui.Context) {
-	t := c.Theme()
+func (h *Home) likedHeader() {
 	albums := h.route.Page == PageLikedAlbums
 	cover := ""
 	if len(h.liked) > 0 {
@@ -1050,203 +1173,207 @@ func (h *Home) likedHeader(c *ui.Context) {
 	if albums {
 		meta = strconv.Itoa(len(h.likedAlbums)) + " 张专辑"
 	}
-	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 8, 0).Children(func() {
-		h.coverFrame(c, cover, 212, 14)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Text(c, "收藏").FontSize(12).FontWeight(600).TextColor(t.Accent)
-			ui.Text(c, "我喜欢").FontSize(30).FontWeight(800).LetterSpacing(-0.6)
-			ui.Text(c, meta).FontSize(13).TextColor(t.TextMuted)
-			ui.Row(c).Gap(10).Margin(10, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 8, 0)).Children(func() {
+		h.coverFrame(cover, 212, 14)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Text("收藏").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Accent))
+			ui.Text("我喜欢").Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6))
+			ui.Text(meta).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+			ui.Row().Style(style.Gap(10), style.Margin(10, 0, 0, 0), style.Align(style.Center)).Children(func() {
 				if albums {
-					if actionPill(c, "qq-liked-refresh", iconReload, "刷新", false).Clicked() {
+					actionPill("qq-liked-refresh", iconReload, "刷新", false).OnClick(func() {
 						h.likedAlbumsLoaded = false
-						h.host.Invalidate()
+						h.refreshPage()
 						h.loadLikedAlbums()
-					}
+					})
 					return
 				}
-				b := actionPill(c, "qq-liked-play", iconPlay, "播放", true)
+				b := actionPill("qq-liked-play", iconPlay, "播放", true)
 				if len(h.liked) == 0 {
 					b.Disabled(true)
 				}
-				if b.Clicked() {
+				b.OnClick(func() {
 					h.play(h.liked, 0)
-				}
-				sb := actionPill(c, "qq-liked-shuffle", iconShuffle, "随机播放", false)
+				})
+				sb := actionPill("qq-liked-shuffle", iconShuffle, "随机播放", false)
 				if len(h.liked) == 0 {
 					sb.Disabled(true)
 				}
-				if sb.Clicked() {
+				sb.OnClick(func() {
 					h.shuffle(h.liked)
-				}
+				})
 			})
 		})
 	})
-	ui.Row(c).Margin(28, 0, 18, 0).Children(func() {
+	ui.Row().Style(style.Margin(28, 0, 18, 0)).Children(func() {
 		at := 0
 		if albums {
 			at = 1
 		}
-		if segmented(c.Key("qq-liked-tabs"), &at, "单曲", "专辑") {
+		selected := ui.NewSignal(at)
+		desktop.Segmented(selected, "单曲", "专辑").OnChange(func() {
+			at := selected.Get()
 			if at == 1 {
 				h.Open(Route{Page: PageLikedAlbums})
 			} else {
 				h.Open(Route{Page: PageLiked})
 			}
-		}
+		})
 	})
 }
 
 // likedRetry keeps the header and tabs above a failed load, with a retry.
-func (h *Home) likedRetry(c *ui.Context, msg string) {
-	h.pageList(c, "qq-liked-empty", h.listState(), 2, func(i int) {
+func (h *Home) likedRetry(msg string) {
+	h.pageList("qq-liked-empty", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.likedHeader(c)
+			h.likedHeader()
 			return
 		}
-		ui.Column(c).Justify(ui.Center).AlignItems(ui.Center).Margin(40, 0, 40, 0).Gap(12).Children(func() {
-			ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
-			if actionPill(c, "qq-liked-retry", iconReload, "重试", false).Clicked() {
+		ui.Column().Style(style.Justify(style.Center), style.Align(style.Center), style.Margin(40, 0, 40, 0), style.Gap(12)).Children(func() {
+			ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+			actionPill("qq-liked-retry", iconReload, "重试", false).OnClick(func() {
 				h.likedErr, h.likedLoaded, h.likedLoading = "", false, false
 				h.loadLiked()
-			}
+			})
 		})
 	})
 }
 
 // likedEmpty keeps the header and tabs above an empty list.
-func (h *Home) likedEmpty(c *ui.Context, msg string) {
-	h.pageList(c, "qq-liked-empty", h.listState(), 2, func(i int) {
+func (h *Home) likedEmpty(msg string) {
+	h.pageList("qq-liked-empty", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.likedHeader(c)
+			h.likedHeader()
 			return
 		}
-		ui.Row(c).Justify(ui.Center).Margin(64, 0, 64, 0).Children(func() {
-			ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Row().Style(style.Justify(style.Center), style.Margin(64, 0, 64, 0)).Children(func() {
+			ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		})
 	})
 }
 
 // coverFrame is a collection's artwork with the shadow the reference gives it.
-func (h *Home) coverFrame(c *ui.Context, url string, size, radius float32) {
-	box := ui.Box(c).Size(size, size).Radius(radius).Shadow(0, 18, 40, -10, ui.RGBA(0, 0, 0, 0.35))
-	box.Children(func() { h.coverAtSize(c, url, size, radius) })
+func (h *Home) coverFrame(url string, size, radius float32) {
+	box := ui.Box().Style(style.Width(size), style.Height(size), style.Radius(radius), style.Shadow(style.BoxShadow{X: 0, Y: 18, Blur: 40, Spread: -10, Color: style.RGBA(0, 0, 0, 0.35)}))
+	box.Children(func() { h.coverAtSize(url, size, radius) })
 }
 
-func (h *Home) purchasedPage(c *ui.Context) {
+func (h *Home) purchasedPage() {
 	if h.state.Profile() == nil {
-		h.loginPrompt(c)
+		h.loginPrompt()
 		return
 	}
 	empty := len(h.purchasedSongs) == 0 && len(h.purchasedAlbums) == 0
 	if h.purchasedLoading && !h.purchasedLoaded && empty {
-		h.platformTrackSkeleton(c, TrackView{})
+		h.platformTrackSkeleton(TrackView{})
 		return
 	}
 	if h.purchasedErr != nil && !h.purchasedLoaded && empty {
-		h.message(c, "加载失败，请稍后重试", h.loadPurchased)
+		h.message("加载失败，请稍后重试", h.loadPurchased)
 		return
 	}
 	// The tabs live in the page header so an empty tab still keeps the way
 	// back to the other one.
 	if h.purchasedTab == 1 {
 		if len(h.purchasedSongs) == 0 {
-			h.purchasedEmpty(c, "暂无已购单曲")
+			h.purchasedEmpty("暂无已购单曲")
 			return
 		}
-		h.renderTracks(c, staticTracks(h.purchasedSongs), TrackView{
+		h.renderTracks(staticTracks(h.purchasedSongs), TrackView{
 			Title: "已购音乐", Sub: "QQ 音乐",
 			OnPlay: func(i int) { h.play(h.purchasedSongs, i) },
 
 			Header: h.purchasedHeader,
 			Menu:   h.trackMenu, Liked: h.state.Liked, Favorite: h.favorite,
 			ShowAlbum: true,
-			Footer: func(c *ui.Context) {
-				h.moreFooter(c, h.purchasedSongsMore, h.purchasedMoreBusy, func() { h.morePurchased(false) })
+			Footer: func() {
+				h.moreFooter(h.purchasedSongsMore, h.purchasedMoreBusy, func() { h.morePurchased(false) })
 			},
 		})
 		return
 	}
 	if h.purchasedTab == 0 {
 		if len(h.purchasedAlbums) == 0 {
-			h.purchasedEmpty(c, "暂无已购专辑")
+			h.purchasedEmpty("暂无已购专辑")
 			return
 		}
-		h.renderCards(c, staticCards(h.purchasedAlbums), CardView{
+		h.renderCards(staticCards(h.purchasedAlbums), CardView{
 			Title: "已购音乐", Count: len(h.purchasedAlbums), NoPlay: true,
 			Header: h.purchasedHeader,
 			OnOpen: func(id int64) { h.Open(Route{Page: PageAlbum, ID: id}) },
-			Footer: func(c *ui.Context) {
-				h.moreFooter(c, h.purchasedAlbumsMore, h.purchasedMoreBusy, func() { h.morePurchased(true) })
+			Footer: func() {
+				h.moreFooter(h.purchasedAlbumsMore, h.purchasedMoreBusy, func() { h.morePurchased(true) })
 			},
 		})
 		return
 	}
 }
 
-func (h *Home) purchasedHeader(c *ui.Context) {
-	h.heading(c, "已购音乐", "")
-	ui.Row(c).AlignItems(ui.Center).Gap(12).Margin(0, 0, 18, 0).Children(func() {
+func (h *Home) purchasedHeader() {
+	h.heading("已购音乐", "")
+	ui.Row().Style(style.Align(style.Center), style.Gap(12), style.Margin(0, 0, 18, 0)).Children(func() {
 		at := h.purchasedTab
-		if segmented(c.Key("qq-purchased-tabs"), &at, "专辑", "单曲") {
+		selected := ui.NewSignal(at)
+		desktop.Segmented(selected, "专辑", "单曲").OnChange(func() {
+			at := selected.Get()
 			h.purchasedTab = at
-			h.host.Invalidate()
-		}
-		ui.Box(c).Grow(1)
+			h.refreshPage()
+		})
+		ui.Box().Style(style.Grow(1))
 		if len(h.purchasedSongs) > 0 {
-			if actionPill(c, "qq-purchased-play", iconPlay, "播放", true).Clicked() {
+			actionPill("qq-purchased-play", iconPlay, "播放", true).OnClick(func() {
 				h.play(h.purchasedSongs, 0)
-			}
+			})
 		}
-		if actionPill(c, "qq-purchased-refresh", iconReload, "刷新", false).Clicked() {
+		actionPill("qq-purchased-refresh", iconReload, "刷新", false).OnClick(func() {
 			h.refreshPurchased()
-		}
+		})
 	})
 }
 
 // moreFooter is the foot of a page that loads more, or says there is no more.
-func (h *Home) moreFooter(c *ui.Context, more, busy bool, load func()) {
+func (h *Home) moreFooter(more, busy bool, load func()) {
 	if !more {
-		ui.Text(c, "没有更多了").FontSize(12).TextColor(c.Theme().TextMuted)
+		ui.Text("没有更多了").Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
 		return
 	}
 	label := "加载更多"
 	if busy {
 		label = "正在加载…"
 	}
-	b := actionPill(c, "qq-more", iconReload, label, false)
+	b := actionPill("qq-more", iconReload, label, false)
 	if busy {
 		b.Disabled(true)
 	}
-	if b.Clicked() {
+	b.OnClick(func() {
 		load()
-	}
+	})
 }
 
 // purchasedEmpty keeps the header and tabs above an empty result instead of
 // handing zero rows to the track and card lists.
-func (h *Home) purchasedEmpty(c *ui.Context, msg string) {
-	h.pageList(c, "qq-purchased-empty", h.listState(), 2, func(i int) {
+func (h *Home) purchasedEmpty(msg string) {
+	h.pageList("qq-purchased-empty", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.purchasedHeader(c)
+			h.purchasedHeader()
 			return
 		}
-		ui.Row(c).Justify(ui.Center).Margin(64, 0, 64, 0).Children(func() {
-			ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Row().Style(style.Justify(style.Center), style.Margin(64, 0, 64, 0)).Children(func() {
+			ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		})
 	})
 }
 
-func (h *Home) playlistPage(c *ui.Context) {
+func (h *Home) playlistPage() {
 	h.mu.Lock()
 	p := h.playlists[h.route.ID]
 	h.mu.Unlock()
 	if p == nil || p.loading {
-		h.platformTrackSkeleton(c, TrackView{})
+		h.platformTrackSkeleton(TrackView{})
 		return
 	}
 	if p.err != nil {
-		h.message(c, "加载失败，请稍后重试", func() {
+		h.message("加载失败，请稍后重试", func() {
 			h.mu.Lock()
 			delete(h.playlists, h.route.ID)
 			h.mu.Unlock()
@@ -1255,26 +1382,26 @@ func (h *Home) playlistPage(c *ui.Context) {
 		return
 	}
 	pl := p.pl
-	h.renderTracks(c, staticTracks(pl.Tracks), TrackView{
+	h.renderTracks(staticTracks(pl.Tracks), TrackView{
 		Title: pl.Name, Sub: "歌单", Cover: pl.Cover(),
 		OnPlay: func(i int) { h.play(pl.Tracks, i) },
 
-		Header: func(c *ui.Context) { h.playlistHeader(c, pl) },
+		Header: func() { h.playlistHeader(pl) },
 		Menu:   h.trackMenu, Liked: h.state.Liked, Favorite: h.favorite,
 		ShowAlbum: true,
 	})
 }
 
-func (h *Home) playlistHeader(c *ui.Context, pl pluginapi.Playlist) {
-	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 26, 0).Children(func() {
-		h.coverAtSize(c, playlistCover(pl), 212, 14)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
+func (h *Home) playlistHeader(pl pluginapi.Playlist) {
+	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
+		h.coverAtSize(playlistCover(pl), 212, 14)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
 			kind := "歌单"
 			if pl.UpdateFreq != "" {
 				kind = "榜单 · " + pl.UpdateFreq
 			}
-			ui.Text(c, kind).FontSize(12).FontWeight(600).TextColor(c.Theme().Accent)
-			ui.Text(c, pl.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
+			ui.Text(kind).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Accent))
+			ui.Text(pl.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
 			var meta []string
 			if pl.Creator.Nickname != "" {
 				meta = append(meta, pl.Creator.Nickname)
@@ -1283,16 +1410,16 @@ func (h *Home) playlistHeader(c *ui.Context, pl pluginapi.Playlist) {
 			if pl.PlayCount > 0 {
 				meta = append(meta, plays(pl.PlayCount)+" 次播放")
 			}
-			ui.Text(c, strings.Join(meta, " · ")).FontSize(13).TextColor(c.Theme().TextMuted)
-			h.description(c, pl.Description)
-			ui.Row(c).Gap(10).Margin(10, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-				if actionPill(c, "qq-list-play", iconPlay, "播放", true).Clicked() {
+			ui.Text(strings.Join(meta, " · ")).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+			h.description(pl.Description)
+			ui.Row().Style(style.Gap(10), style.Margin(10, 0, 0, 0), style.Align(style.Center)).Children(func() {
+				actionPill("qq-list-play", iconPlay, "播放", true).OnClick(func() {
 					h.play(pl.Tracks, 0)
-				}
-				if actionPill(c, "qq-list-shuffle", iconShuffle, "随机播放", false).Clicked() {
+				})
+				actionPill("qq-list-shuffle", iconShuffle, "随机播放", false).OnClick(func() {
 					h.shuffle(pl.Tracks)
-				}
-				h.playlistMore(c, pl)
+				})
+				h.playlistMore(pl)
 			})
 		})
 	})
@@ -1300,17 +1427,17 @@ func (h *Home) playlistHeader(c *ui.Context, pl pluginapi.Playlist) {
 
 // playlistMore offers the actions the account has on this list: renaming or
 // deleting the ones it made, unfavouriting the ones it saved.
-func (h *Home) playlistMore(c *ui.Context, pl pluginapi.Playlist) {
+func (h *Home) playlistMore(pl pluginapi.Playlist) {
 	if backend.OwnedPlaylist(pl.ID) {
-		h.moreButton(c, "qq-list-more", func(m *ui.Menu) { h.playlistMenu(m, pl) })
+		h.moreButton("qq-list-more", func(m *ui.Menu) { h.playlistMenu(m, pl) })
 		return
 	}
 	for _, item := range h.state.Playlists() {
 		if item.ID == pl.ID {
-			h.moreButton(c, "qq-list-more", func(m *ui.Menu) {
-				if m.Item("取消收藏…").Chosen() {
+			h.moreButton("qq-list-more", func(m *ui.Menu) {
+				m.Item("取消收藏…").OnClick(func() {
 					h.unfavoritePlaylist(pl)
-				}
+				})
 			})
 			return
 		}
@@ -1344,64 +1471,58 @@ func (h *Home) removeFromPlaylist(pid, trackID int64) {
 			}
 			h.mu.Unlock()
 			h.host.Toast("已移出歌单")
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
 
 // description shows two lines of prose; prose longer than that opens a
 // card with the whole of it after a moment under the pointer.
-func (h *Home) description(c *ui.Context, raw string) {
+func (h *Home) description(raw string) {
+	c := ui.Current()
 	text := cleanDescription(raw)
 	if text == "" {
 		return
 	}
-	t := c.Theme()
 	preview := strings.ReplaceAll(text, "\n", " ")
-	anchor := ui.Text(c.Key("qq-description"), preview).FontSize(12.5).TextColor(t.TextMuted).
-		MaxLines(2).LineHeight(1.45).Margin(2, 0, 0, 0).Label("简介").Description(text).Focusable()
-	width := anchor.LayoutBounds().W
-	if width <= 0 {
-		c.Invalidate()
-		return
+	const size, leading = 12.5, 1.45
+	anchor := ui.Text(preview).Key("qq-description").Style(style.FontSize(size), style.TextColor(style.Palette.TextMuted), style.MaxLines(2), style.LineHeight(leading), style.Margin(2, 0, 0, 0)).Label("简介").Description(text).Focusable()
+	open := ui.NewSignal(false)
+	hover, focus := false, false
+	var stop func()
+	shouldExpand := func() bool {
+		w := anchor.Size().Get().Width
+		return w > 0 && ui.ShapeText(preview, style.Of(style.Font(c.Theme().Font), style.FontSize(size), style.LineHeight(leading)), w).Height > 2*size*leading+.5
 	}
-	font := ui.Font{Family: t.Font, Size: 12.5, LineHeight: 1.45, Lang: c.Locale()}
-	_, height := ui.ShapeText(preview, font, width).Size()
-	if height <= 2*font.Size*font.LineHeight+0.5 {
-		return
-	}
-	s := ui.Local(anchor, "description", func() descHover { return descHover{} })
-	now := c.Now()
-	hovered, focused := anchor.Hovered(), anchor.FocusVisible()
-	if hovered || focused {
-		if s.entered.IsZero() {
-			s.entered = now
+	sync := func() {
+		if stop != nil {
+			stop()
+			stop = nil
 		}
-		if focused {
-			s.open = true
-		} else if !s.open {
-			if wait := 500*time.Millisecond - now.Sub(s.entered); wait > 0 {
-				c.After(wait)
-			} else {
-				s.open = true
-			}
+		if !shouldExpand() || (!hover && !focus) {
+			open.Set(false)
+			return
 		}
-	} else {
-		s.entered = time.Time{}
-		s.open = false
+		if focus {
+			open.Set(true)
+			return
+		}
+		stop = c.After(500*time.Millisecond, func() { open.Set(true) })
 	}
-	ui.PopoverBase(c.Key("qq-description-card"), anchor, &s.open, func(panel ui.Element) {
-		panel.Width(440).Padding(14, 16).Radius(12).Margin(8, 0, 0, 0).
-			Background(t.Background).Border(1, t.Border).Shadow(0, 10, 30, -8, ui.RGBA(0, 0, 0, 0.3)).Label("完整简介")
-		ui.Scroll(c.Key("qq-description-scroll")).Height(220).Children(func() {
-			ui.Text(c, text).FontSize(12.5).LineHeight(1.55)
-		})
+	anchor.OnHover(func(in bool) { hover = in; sync() }).OnFocus(func(in bool) { focus = in; sync() })
+	ui.OnCleanup(func() {
+		if stop != nil {
+			stop()
+		}
 	})
-}
-
-type descHover struct {
-	entered time.Time
-	open    bool
+	ui.PopoverBase(anchor, open, func(panel ui.Element) {
+		panel.Key("qq-description-card").Style(style.Width(440), style.Padding(14, 16), style.Radius(12),
+			style.Background(style.Palette.Background), style.BorderWidth(1), style.BorderColor(style.Palette.Border),
+			style.Shadow(style.BoxShadow{Y: 10, Blur: 30, Spread: -8, Color: style.RGBA(0, 0, 0, .3)})).Label("完整简介")
+		ui.ScrollView().Key("qq-description-scroll").Style(style.Height(220)).Children(func() {
+			ui.Text(text).Style(style.FontSize(size), style.LineHeight(1.55))
+		})
+	}, ui.Placement{Side: ui.SideBottom, Align: style.Start, Offset: 8})
 }
 
 // cleanDescription turns QQ's HTML prose into the plain lines the page shows.
@@ -1436,53 +1557,51 @@ func plays(n float64) string {
 	}
 }
 
-func (h *Home) albumPage(c *ui.Context) {
+func (h *Home) albumPage() {
 	h.mu.Lock()
 	p := h.albums[h.route.ID]
 	h.mu.Unlock()
 	if p == nil || p.loading {
-		h.platformTrackSkeleton(c, TrackView{})
+		h.platformTrackSkeleton(TrackView{})
 		return
 	}
 	if p.err != nil {
-		h.message(c, "加载失败，请稍后重试", func() { h.retryAlbum(h.route.ID) })
+		h.message("加载失败，请稍后重试", func() { h.retryAlbum(h.route.ID) })
 		return
 	}
-	h.renderTracks(c, staticTracks(p.tracks), TrackView{
+	h.renderTracks(staticTracks(p.tracks), TrackView{
 		Title: p.al.Name, Sub: "专辑", Cover: p.al.PicURL,
 		OnPlay: func(i int) { h.play(p.tracks, i) },
 
-		Header: func(c *ui.Context) {
-			ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 26, 0).Children(func() {
-				h.coverFrame(c, p.al.PicURL, 212, 14)
-				ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-					ui.Text(c, "专辑").FontSize(12).FontWeight(600).TextColor(c.Theme().Accent)
-					ui.Text(c, p.al.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
-					t := c.Theme()
-					ui.RichText(c).FontSize(13).TextColor(t.TextMuted).Children(func() {
+		Header: func() {
+			ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 26, 0)).Children(func() {
+				h.coverFrame(p.al.PicURL, 212, 14)
+				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+					ui.Text("专辑").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Accent))
+					ui.Text(p.al.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
+
+					ui.RichText(func() {
 						for i := range p.al.Artists {
 							ar := p.al.Artists[i]
 							if i > 0 {
-								ui.Text(c, " / ")
+								ui.Text(" / ")
 							}
-							link := ui.Link(c, ar.Name, "").TextColor(t.TextMuted)
-							if link.Hovered() {
-								link.TextColor(t.Text)
-							}
+							link := ui.Link(ar.Name, "").Style(style.TextColor(style.Palette.TextMuted))
+							link.Style(style.Hover(style.TextColor(h.pal.text)))
 							link.OnClick(func() { h.Open(Route{Page: PageArtist, ID: ar.ID}) })
 						}
 						meta := " · " + strconv.Itoa(len(p.tracks)) + " 首"
 						if p.al.PublishTime > 0 {
 							meta = " · " + time.UnixMilli(p.al.PublishTime).Format("2006-01-02") + meta
 						}
-						ui.Text(c, meta)
-					})
-					h.description(c, p.al.Description)
-					ui.Row(c).Gap(10).Margin(10, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-						if actionPill(c, "qq-album-play", iconPlay, "播放", true).Clicked() {
+						ui.Text(meta)
+					}).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+					h.description(p.al.Description)
+					ui.Row().Style(style.Gap(10), style.Margin(10, 0, 0, 0), style.Align(style.Center)).Children(func() {
+						actionPill("qq-album-play", iconPlay, "播放", true).OnClick(func() {
 							h.play(p.tracks, 0)
-						}
-						h.albumLike(c, p)
+						})
+						h.albumLike(p)
 					})
 				})
 			})
@@ -1509,22 +1628,20 @@ func (h *Home) retryArtist(id int64) {
 }
 
 // albumLike toggles the album's collection, which QQ keys by album MID.
-func (h *Home) albumLike(c *ui.Context, p *albumPage) {
+func (h *Home) albumLike(p *albumPage) {
 	ctx := h.scope
-	t := c.Theme()
-	icon, label, color := iconHeart, "收藏专辑", t.TextMuted
+
+	icon, label, color := iconHeart, "收藏专辑", style.Palette.TextMuted
 	if p.liked {
-		icon, label, color = iconHeartFill, "取消收藏专辑", ui.Hex("#e5484d")
+		icon, label, color = iconHeartFill, "取消收藏专辑", style.Hex("#e5484d")
 	}
-	b := ui.ButtonBase(c.Key("qq-album-like")).Size(36, 36).Radius(999).Center().FocusRing(false).Label(label)
-	if b.Hovered() {
-		b.Background(t.Text.Alpha(0.06))
-	}
-	b.Children(func() { ui.Icon(c, icon).Size(20, 20).TextColor(color) })
+	b := ui.ButtonBase().Key("qq-album-like").Style(style.Width(36), style.Height(36), style.Radius(999), style.Align(style.Center), style.Justify(style.Center)).FocusRing(false).Label(label)
+	b.Style(style.Hover(style.Background(h.pal.text.Alpha(.06))))
+	b.Children(func() { ui.Icon(icon).Style(style.Width(20), style.Height(20), style.TextColor(color)) })
 	if p.likeBusy || p.al.MID == "" {
 		b.Disabled(true)
 	}
-	if b.Clicked() {
+	b.OnClick(func() {
 		if h.state.Profile() == nil {
 			h.openLogin()
 			return
@@ -1544,58 +1661,58 @@ func (h *Home) albumLike(c *ui.Context, p *albumPage) {
 				}
 				p.liked = want
 				h.loadLikedAlbums()
-				h.host.Invalidate()
+				h.refreshPage()
 			})
 		}()
-	}
+	})
 }
 
-func (h *Home) artistPage(c *ui.Context) {
+func (h *Home) artistPage() {
 	h.mu.Lock()
 	p := h.artists[h.route.ID]
 	h.mu.Unlock()
 	if p == nil || p.loading {
-		h.platformTrackSkeleton(c, TrackView{})
+		h.platformTrackSkeleton(TrackView{})
 		return
 	}
 	if p.err != nil {
-		h.message(c, "加载失败，请稍后重试", func() { h.retryArtist(h.route.ID) })
+		h.message("加载失败，请稍后重试", func() { h.retryArtist(h.route.ID) })
 		return
 	}
 	switch h.artistTab {
 	case 2:
 		if len(p.albums) == 0 {
-			h.artistEmpty(c, p, "暂无专辑")
+			h.artistEmpty(p, "暂无专辑")
 			return
 		}
-		h.renderCards(c, staticCards(p.albums), CardView{
+		h.renderCards(staticCards(p.albums), CardView{
 			Title: p.ar.Name, Count: len(p.albums), NoPlay: true,
-			Header: func(c *ui.Context) { h.artistHeader(c, p) },
+			Header: func() { h.artistHeader(p) },
 			OnOpen: func(id int64) { h.Open(Route{Page: PageAlbum, ID: id}) },
 		})
 	case 1:
 		if len(p.latest) == 0 {
-			h.artistEmpty(c, p, "暂无最新歌曲")
+			h.artistEmpty(p, "暂无最新歌曲")
 			return
 		}
-		h.renderTracks(c, staticTracks(p.latest), TrackView{
+		h.renderTracks(staticTracks(p.latest), TrackView{
 			Title: p.ar.Name, Sub: "最新",
 			OnPlay: func(i int) { h.play(p.latest, i) },
 
-			Header: func(c *ui.Context) { h.artistHeader(c, p) },
+			Header: func() { h.artistHeader(p) },
 			Menu:   h.trackMenu, Liked: h.state.Liked, Favorite: h.favorite,
 			ShowAlbum: true,
 		})
 	default:
 		if len(p.tracks) == 0 {
-			h.artistEmpty(c, p, "暂无歌曲")
+			h.artistEmpty(p, "暂无歌曲")
 			return
 		}
-		h.renderTracks(c, staticTracks(p.tracks), TrackView{
+		h.renderTracks(staticTracks(p.tracks), TrackView{
 			Title: p.ar.Name, Sub: "歌手",
 			OnPlay: func(i int) { h.play(p.tracks, i) },
 
-			Header: func(c *ui.Context) { h.artistHeader(c, p) },
+			Header: func() { h.artistHeader(p) },
 			Menu:   h.trackMenu, Liked: h.state.Liked, Favorite: h.favorite,
 			ShowAlbum: false,
 		})
@@ -1603,19 +1720,19 @@ func (h *Home) artistPage(c *ui.Context) {
 }
 
 // artistEmpty keeps the header and tabs above an empty tab.
-func (h *Home) artistEmpty(c *ui.Context, p *artistPage, msg string) {
-	h.pageList(c, "qq-artist-empty", h.listState(), 2, func(i int) {
+func (h *Home) artistEmpty(p *artistPage, msg string) {
+	h.pageList("qq-artist-empty", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.artistHeader(c, p)
+			h.artistHeader(p)
 			return
 		}
-		ui.Row(c).Justify(ui.Center).Margin(64, 0, 64, 0).Children(func() {
-			ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Row().Style(style.Justify(style.Center), style.Margin(64, 0, 64, 0)).Children(func() {
+			ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		})
 	})
 }
 
-func (h *Home) artistHeader(c *ui.Context, p *artistPage) {
+func (h *Home) artistHeader(p *artistPage) {
 	ar := p.ar
 	photo := ar.Avatar
 	if photo == "" {
@@ -1625,11 +1742,11 @@ func (h *Home) artistHeader(c *ui.Context, p *artistPage) {
 	if h.artistTab == 1 {
 		songs = p.latest
 	}
-	ui.Row(c).Gap(28).AlignItems(ui.End).Padding(0, 0, 8, 0).Children(func() {
-		h.coverFrame(c, photo, 212, 106)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(8).Children(func() {
-			ui.Text(c, "歌手").FontSize(12).FontWeight(600).TextColor(c.Theme().Accent)
-			ui.Text(c, ar.Name).FontSize(30).FontWeight(800).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
+	ui.Row().Style(style.Gap(28), style.Align(style.End), style.Padding(0, 0, 8, 0)).Children(func() {
+		h.coverFrame(photo, 212, 106)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(8)).Children(func() {
+			ui.Text("歌手").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.Accent))
+			ui.Text(ar.Name).Style(style.FontSize(30), style.FontWeight(800), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
 			var meta []string
 			if aka := distinctStrings(append([]string{ar.Trans}, ar.Alias...)); len(aka) > 0 {
 				meta = append(meta, strings.Join(aka, " / "))
@@ -1640,28 +1757,30 @@ func (h *Home) artistHeader(c *ui.Context, p *artistPage) {
 			if ar.AlbumSize > 0 {
 				meta = append(meta, strconv.Itoa(ar.AlbumSize)+" 张专辑")
 			}
-			ui.Text(c, strings.Join(meta, " · ")).FontSize(13).TextColor(c.Theme().TextMuted)
+			ui.Text(strings.Join(meta, " · ")).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 			if desc := strings.TrimSpace(ar.BriefDesc); desc != "" {
-				ui.Text(c, strings.ReplaceAll(desc, "\n", " ")).FontSize(12.5).TextColor(c.Theme().TextMuted).MaxLines(2).LineHeight(1.45).Margin(2, 0, 0, 0)
+				ui.Text(strings.ReplaceAll(desc, "\n", " ")).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.MaxLines(2), style.LineHeight(1.45), style.Margin(2, 0, 0, 0))
 			}
-			ui.Row(c).Gap(10).Margin(10, 0, 0, 0).Children(func() {
-				if actionPill(c, "qq-artist-play", iconPlay, "播放", true).Clicked() {
+			ui.Row().Style(style.Gap(10), style.Margin(10, 0, 0, 0)).Children(func() {
+				actionPill("qq-artist-play", iconPlay, "播放", true).OnClick(func() {
 					h.play(songs, 0)
-				}
-				if actionPill(c, "qq-artist-shuffle", iconShuffle, "随机播放", false).Clicked() {
+				})
+				actionPill("qq-artist-shuffle", iconShuffle, "随机播放", false).OnClick(func() {
 					h.shuffle(songs)
-				}
+				})
 			})
 		})
 	})
-	ui.Row(c).AlignItems(ui.Center).Gap(12).Margin(34, 0, 14, 0).Children(func() {
-		ui.Text(c, []string{"热门歌曲", "最新歌曲", "专辑"}[h.artistTab]).FontSize(19).FontWeight(700).LetterSpacing(-0.3)
-		ui.Box(c).Grow(1)
+	ui.Row().Style(style.Align(style.Center), style.Gap(12), style.Margin(34, 0, 14, 0)).Children(func() {
+		ui.Text([]string{"热门歌曲", "最新歌曲", "专辑"}[h.artistTab]).Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3))
+		ui.Box().Style(style.Grow(1))
 		at := h.artistTab
-		if segmented(c.Key("qq-artist-tabs"), &at, "热门", "最新", "专辑") {
+		selected := ui.NewSignal(at)
+		desktop.Segmented(selected, "热门", "最新", "专辑").OnChange(func() {
+			at := selected.Get()
 			h.artistTab = at
-			h.host.Invalidate()
-		}
+			h.refreshPage()
+		})
 	})
 }
 
@@ -1679,10 +1798,10 @@ func distinctStrings(in []string) []string {
 	return out
 }
 
-func (h *Home) userPage(c *ui.Context) {
+func (h *Home) userPage() {
 	prof := h.state.Profile()
 	if prof == nil {
-		h.loginPrompt(c)
+		h.loginPrompt()
 		return
 	}
 	h.mu.Lock()
@@ -1695,114 +1814,113 @@ func (h *Home) userPage(c *ui.Context) {
 	if p.user == nil && p.loading == 0 {
 		h.loadUser(prof.UserID)
 	}
-	h.pageList(c, "qq-user", h.listState(), 2, func(i int) {
+	h.pageList("qq-user", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.userHeader(c, prof, p)
+			h.userHeader(prof, p)
 			return
 		}
-		h.userPlaylists(c, p)
+		h.userPlaylists(p)
 	})
 }
 
-func (h *Home) userHeader(c *ui.Context, prof *backend.Profile, p *userPage) {
+func (h *Home) userHeader(prof *backend.Profile, p *userPage) {
 	name, avatar, signature := prof.Nickname, prof.AvatarURL, ""
 	if p != nil && p.user != nil {
 		name, avatar, signature = p.user.Nickname, p.user.AvatarURL, p.user.Signature
 	}
-	ui.Row(c).Gap(28).AlignItems(ui.Center).Padding(0, 0, 26, 0).Children(func() {
-		h.coverFrame(c, avatar, 212, 106)
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Start).Gap(8).Children(func() {
-			ui.Text(c, name).MinWidth(0).FontSize(30).FontWeight(700).LetterSpacing(-0.6).MaxLines(2).LineHeight(1.2)
+	ui.Row().Style(style.Gap(28), style.Align(style.Center), style.Padding(0, 0, 26, 0)).Children(func() {
+		h.coverFrame(avatar, 212, 106)
+		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Align(style.Start), style.Gap(8)).Children(func() {
+			ui.Text(name).Style(style.MinWidth(0), style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6), style.MaxLines(2), style.LineHeight(1.2))
 			if p != nil {
-				h.membershipBadge(c, p)
+				h.membershipBadge(p)
 			}
 			if signature != "" {
-				ui.Text(c, signature).FontSize(12.5).TextColor(c.Theme().TextMuted).MaxLines(2).LineHeight(1.45)
+				ui.Text(signature).Style(style.FontSize(12.5), style.TextColor(style.Palette.TextMuted), style.MaxLines(2), style.LineHeight(1.45))
 			}
 		})
 	})
 }
 
-func (h *Home) membershipBadge(c *ui.Context, p *userPage) {
-	t := c.Theme()
-	label, ink, bg := "会员状态未知", t.TextMuted, t.Text.Alpha(0.06)
+func (h *Home) membershipBadge(p *userPage) {
+	label, ink, bg := "会员状态未知", style.Palette.TextMuted, style.Palette.Text.Alpha(0.06)
 	switch p.membership {
 	case backend.MembershipSuper:
-		label, ink, bg = "超级会员", t.Accent, t.Accent.Alpha(0.16)
+		label, ink, bg = "超级会员", style.Palette.Accent, style.Palette.Accent.Alpha(0.16)
 	case backend.MembershipGreen:
-		label, ink, bg = "绿钻会员", t.Accent, t.Accent.Alpha(0.10)
+		label, ink, bg = "绿钻会员", style.Palette.Accent, style.Palette.Accent.Alpha(0.10)
 	case backend.MembershipFree:
 		label = "免费账号"
 	}
 	if p.memberErr != nil {
-		label, ink, bg = "会员状态暂不可用", t.TextMuted, t.Text.Alpha(0.06)
+		label, ink, bg = "会员状态暂不可用", style.Palette.TextMuted, style.Palette.Text.Alpha(0.06)
 	} else if p.memberBusy && p.membership == "" {
 		label = "正在查询会员状态"
 	}
-	ui.Box(c).Padding(3, 8).Radius(4).Background(bg).Children(func() {
-		ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(ink).SingleLine()
+	ui.Box().Style(style.Padding(3, 8), style.Radius(4), style.Background(bg)).Children(func() {
+		ui.Text(label).Style(style.FontSize(11), style.FontWeight(500), style.TextColor(ink), style.SingleLine(true))
 	})
 }
 
-func (h *Home) userPlaylists(c *ui.Context, p *userPage) {
-	ui.Text(c, "创建的歌单").FontSize(19).FontWeight(700).LetterSpacing(-0.3).Margin(0, 0, 14, 0)
+func (h *Home) userPlaylists(p *userPage) {
+	c := ui.Current()
+	ui.Text("创建的歌单").Style(style.FontSize(19), style.FontWeight(700), style.LetterSpacing(-0.3), style.Margin(0, 0, 14, 0))
 	if len(p.playlists) == 0 {
 		label := "暂无公开歌单"
 		if p != nil && p.loading > 0 {
 			label = "正在加载歌单…"
 		}
-		ui.Row(c).Justify(ui.Center).Margin(24, 0, 48, 0).Children(func() {
-			ui.Text(c, label).FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Row().Style(style.Justify(style.Center), style.Margin(24, 0, 48, 0)).Children(func() {
+			ui.Text(label).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		})
 		return
 	}
-	cols := h.columns(c, 168)
-	w, _ := c.Size()
+	cols := h.columns(168)
+	w := c.Size().Get().Width
 	inner := w - 232 - 80
 	cardW := (inner - 20*float32(cols-1)) / float32(cols)
-	ui.Grid(c).Columns(cols).GapX(20).GapY(28).Children(func() {
+	ui.Box().Style(style.Columns(style.Repeat(cols, style.Fr(1))), style.GapX(20), style.GapY(28)).Children(func() {
 		for _, pl := range p.playlists {
-			h.playlistCard(c, pl, cardW, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
+			h.playlistCard(pl, cardW, func(id int64) { h.Open(Route{Page: PagePlaylist, ID: id}) })
 		}
 	})
 }
 
 // playlistCard is a cover card: its count over the cover, a play button
 // under the pointer, and its name below.
-func (h *Home) playlistCard(c *ui.Context, pl pluginapi.Playlist, cardW float32, open func(int64)) {
-	b := ui.ButtonBase(c.Key("qq-card-" + strconv.FormatInt(pl.ID, 10))).Column().Gap(8).AlignItems(ui.Stretch).FocusRing(false).Label(pl.Name)
-	hovered := b.Hovered()
+func (h *Home) playlistCard(pl pluginapi.Playlist, cardW float32, open func(int64)) {
+	b := ui.ButtonBase().Key("qq-card-"+strconv.FormatInt(pl.ID, 10)).Style(style.Direction(style.Vertical), style.Gap(8), style.Align(style.Stretch)).FocusRing(false).Label(pl.Name)
+	hovered := ui.NewSignal(false)
+	b.OnHover(hovered.Set)
 	b.Children(func() {
-		art := ui.Box(c).Size(cardW, cardW).Radius(10)
-		if hovered {
-			art.AnimatePose(ui.Pose{Y: -3}, ui.Snappy)
-		}
+		art := ui.Box().Style(style.Width(cardW), style.Height(cardW), style.Radius(10))
+		h.liftCard(art, hovered.Get)
 		art.Children(func() {
-			h.coverAtSize(c, playlistCover(pl), cardW, 10)
+			h.coverAtSize(playlistCover(pl), cardW, 10)
 			if pl.PlayCount > 0 {
-				ui.Row(c).Absolute().Top(8).Right(8).Padding(2, 7).Radius(999).Gap(3).AlignItems(ui.Center).
-					Background(ui.RGBA(0, 0, 0, 0.38)).Children(func() {
-					ui.Icon(c, iconHeadset).Size(10, 10).TextColor(ui.RGBA(255, 255, 255, 0.95))
-					ui.Text(c, plays(pl.PlayCount)).FontSize(10.5).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.95))
+				ui.Row().Style(style.Position(style.Absolute), style.Top(8), style.Right(8), style.Padding(2, 7), style.Radius(999), style.Gap(3), style.Align(style.Center), style.Background(style.RGBA(0, 0, 0, 0.38))).Children(func() {
+					ui.Icon(iconHeadset).Style(style.Width(10), style.Height(10), style.TextColor(style.RGBA(255, 255, 255, 0.95)))
+					ui.Text(plays(pl.PlayCount)).Style(style.FontSize(10.5), style.FontWeight(600), style.TextColor(style.RGBA(255, 255, 255, 0.95)))
 				})
 			}
-			if hovered {
-				pb := ui.ButtonBase(c.Key("play")).Absolute().Right(10).Bottom(10).Size(36, 36).Radius(18).Center().
-					Background(ui.RGBA(255, 255, 255, 0.92)).FocusRing(false).Label("播放")
-				pb.Children(func() { ui.Icon(c, iconPlay).Size(14, 14).TextColor(ui.RGBA(20, 20, 22, 1)) })
-				if pb.Clicked() {
+			ui.Show(hovered, func() {
+				pb := ui.ButtonBase().Key("play").Style(style.Position(style.Absolute), style.Right(10), style.Bottom(10), style.Width(36), style.Height(36), style.Radius(18), style.Align(style.Center), style.Justify(style.Center), style.Background(style.RGBA(255, 255, 255, 0.92))).FocusRing(false).Label("播放")
+				pb.Children(func() {
+					ui.Icon(iconPlay).Style(style.Width(14), style.Height(14), style.TextColor(style.RGBA(20, 20, 22, 1)))
+				})
+				pb.OnClick(func() {
 					h.playPlaylist(pl.ID)
-				}
-			}
+				})
+			})
 		})
-		ui.Text(c, pl.Name).FontSize(13).FontWeight(500).MaxLines(1)
+		ui.Text(pl.Name).Style(style.FontSize(13), style.FontWeight(500), style.MaxLines(1))
 		if pl.UpdateFreq != "" {
-			ui.Text(c, pl.UpdateFreq).FontSize(12).TextColor(c.Theme().TextMuted).SingleLine()
+			ui.Text(pl.UpdateFreq).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
 		}
 	})
-	if b.Clicked() {
+	b.OnClick(func() {
 		open(pl.ID)
-	}
+	})
 }
 
 const (
@@ -1811,27 +1929,27 @@ const (
 	searchAlbums
 )
 
-func (h *Home) searchPage(c *ui.Context) {
+func (h *Home) searchPage() {
 	if h.search.query == "" {
-		h.message(c, "输入关键词搜索 QQ 音乐", nil)
+		h.message("输入关键词搜索 QQ 音乐", nil)
 		return
 	}
 	switch h.searchKind {
 	case searchArtists:
 		p := h.search.artists
 		if p == nil {
-			h.platformSearchSkeleton(c)
+			h.platformSearchSkeleton()
 			return
 		}
 		if p.Total() == 0 {
-			h.searchEmpty(c, "没有找到相关歌手")
+			h.searchEmpty("没有找到相关歌手")
 			return
 		}
 		count := 0
 		if p.Total() > 0 {
 			count = p.Total()
 		}
-		h.renderCards(c, p, CardView{
+		h.renderCards(p, CardView{
 			Title: "“" + h.search.query + "”", Count: count, Round: true,
 			Header: h.searchHeader,
 			OnOpen: func(id int64) { h.Open(Route{Page: PageArtist, ID: id}) },
@@ -1839,18 +1957,18 @@ func (h *Home) searchPage(c *ui.Context) {
 	case searchAlbums:
 		p := h.search.albums
 		if p == nil {
-			h.platformSearchSkeleton(c)
+			h.platformSearchSkeleton()
 			return
 		}
 		if p.Total() == 0 {
-			h.searchEmpty(c, "没有找到相关专辑")
+			h.searchEmpty("没有找到相关专辑")
 			return
 		}
 		count := 0
 		if p.Total() > 0 {
 			count = p.Total()
 		}
-		h.renderCards(c, p, CardView{
+		h.renderCards(p, CardView{
 			Title: "“" + h.search.query + "”", Count: count, NoPlay: true,
 			Header: h.searchHeader,
 			OnOpen: func(id int64) { h.Open(Route{Page: PageAlbum, ID: id}) },
@@ -1858,14 +1976,14 @@ func (h *Home) searchPage(c *ui.Context) {
 	default:
 		p := h.search.songs
 		if p == nil {
-			h.platformSearchSkeleton(c)
+			h.platformSearchSkeleton()
 			return
 		}
 		if p.Total() == 0 {
-			h.searchEmpty(c, "没有找到相关单曲")
+			h.searchEmpty("没有找到相关单曲")
 			return
 		}
-		h.renderTracks(c, lazyTracks(p), TrackView{
+		h.renderTracks(lazyTracks(p), TrackView{
 			Title:  "“" + h.search.query + "”",
 			OnPlay: h.playSearch,
 
@@ -1878,7 +1996,7 @@ func (h *Home) searchPage(c *ui.Context) {
 
 // searchHeader shows what was searched for, how many it found, and the tabs
 // of the kinds it may look for instead.
-func (h *Home) searchHeader(c *ui.Context) {
+func (h *Home) searchHeader() {
 	sub := "搜索"
 	switch h.searchKind {
 	case searchArtists:
@@ -1892,13 +2010,15 @@ func (h *Home) searchHeader(c *ui.Context) {
 		}
 		sub = "搜索 · 找到 " + strconv.Itoa(n) + " 首单曲"
 	}
-	h.heading(c, "“"+h.search.query+"”", sub)
-	ui.Row(c).Margin(0, 0, 18, 0).Children(func() {
+	h.heading("“"+h.search.query+"”", sub)
+	ui.Row().Style(style.Margin(0, 0, 18, 0)).Children(func() {
 		at := h.searchKind
-		if segmented(c.Key("qq-search-tabs"), &at, "单曲", "歌手", "专辑") {
+		selected := ui.NewSignal(at)
+		desktop.Segmented(selected, "单曲", "歌手", "专辑").OnChange(func() {
+			at := selected.Get()
 			h.searchKind = at
-			h.host.Invalidate()
-		}
+			h.refreshPage()
+		})
 	})
 }
 
@@ -1911,14 +2031,14 @@ func pagerTotal[T any](p *paging.Pager[T]) int {
 
 // searchEmpty keeps the header and tabs above an empty kind instead of
 // handing zero rows to the track or card lists.
-func (h *Home) searchEmpty(c *ui.Context, msg string) {
-	h.pageList(c, "qq-search-empty", h.listState(), 2, func(i int) {
+func (h *Home) searchEmpty(msg string) {
+	h.pageList("qq-search-empty", h.listState(), 2, func(i int) {
 		if i == 0 {
-			h.searchHeader(c)
+			h.searchHeader()
 			return
 		}
-		ui.Row(c).Justify(ui.Center).Margin(64, 0, 64, 0).Children(func() {
-			ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
+		ui.Row().Style(style.Justify(style.Center), style.Margin(64, 0, 64, 0)).Children(func() {
+			ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 		})
 	})
 }
@@ -1980,55 +2100,57 @@ func (h *Home) shuffleSearch() {
 	}()
 }
 
-func (h *Home) trackPage(c *ui.Context, title, sub string, list []pluginapi.Track) {
-	h.renderTracks(c, staticTracks(list), TrackView{
+func (h *Home) trackPage(title, sub string, list []pluginapi.Track) {
+	h.renderTracks(staticTracks(list), TrackView{
 		Title: title, Sub: sub,
 		OnPlay: func(i int) { h.play(list, i) },
 
-		Header: func(c *ui.Context) { h.heading(c, title, sub) },
+		Header: func() { h.heading(title, sub) },
 		Menu:   h.trackMenu, Liked: h.state.Liked, Favorite: h.favorite,
 		ShowAlbum: true,
 	})
 }
 
-func (h *Home) heading(c *ui.Context, title, sub string) {
-	ui.Column(c).Gap(4).Margin(0, 0, 18, 0).Children(func() {
+func (h *Home) heading(title, sub string) {
+	ui.Column().Style(style.Gap(4), style.Margin(0, 0, 18, 0)).Children(func() {
 		if sub != "" {
-			ui.Text(c, sub).FontSize(12).FontWeight(600).TextColor(c.Theme().TextMuted).LetterSpacing(0.4)
+			ui.Text(sub).Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.LetterSpacing(0.4))
 		}
-		ui.Text(c, title).FontSize(30).FontWeight(700).LetterSpacing(-0.6)
+		ui.Text(title).Style(style.FontSize(30), style.FontWeight(700), style.LetterSpacing(-0.6))
 	})
 }
 
-func (h *Home) cardsPage(c *ui.Context, title string, cards []pluginapi.Playlist, open, play func(int64)) {
+func (h *Home) cardsPage(title string, cards []pluginapi.Playlist, open, play func(int64)) {
 	if len(cards) == 0 {
-		h.message(c, "暂无内容", nil)
+		h.message("暂无内容", nil)
 		return
 	}
-	header := func(c *ui.Context) { h.heading(c, title, "QQ 音乐") }
-	h.renderCards(c, staticCards(cards), CardView{
+	header := func() { h.heading(title, "QQ 音乐") }
+	h.renderCards(staticCards(cards), CardView{
 		Title: title, Count: len(cards), Header: header,
 		OnOpen: open,
 		OnPlay: play,
 	})
 }
 
-func (h *Home) message(c *ui.Context, msg string, retry func()) {
-	ui.Column(c).Fill().Center().Gap(12).Children(func() {
-		ui.Text(c, msg).FontSize(13).TextColor(c.Theme().TextMuted)
-		if retry != nil && actionPill(c, "qq-retry", iconReload, "重试", false).Clicked() {
-			retry()
+func (h *Home) message(msg string, retry func()) {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(12)).Children(func() {
+		ui.Text(msg).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+		if retry != nil {
+			actionPill("qq-retry", iconReload, "重试", false).OnClick(func() {
+				retry()
+			})
 		}
 	})
 }
 
-func (h *Home) loginPrompt(c *ui.Context) {
-	ui.Column(c).Fill().Center().Gap(12).Children(func() {
-		ui.Text(c, "登录 QQ 音乐").FontSize(20).FontWeight(700)
-		ui.Text(c, "登录后可查看我喜欢、收藏专辑、已购音乐和个人歌单").FontSize(13).TextColor(c.Theme().TextMuted)
-		if actionPill(c, "qq-login-prompt", iconUser, "登录 QQ 音乐", true).Clicked() {
+func (h *Home) loginPrompt() {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Align(style.Center), style.Justify(style.Center), style.Gap(12)).Children(func() {
+		ui.Text("登录 QQ 音乐").Style(style.FontSize(20), style.FontWeight(700))
+		ui.Text("登录后可查看我喜欢、收藏专辑、已购音乐和个人歌单").Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
+		actionPill("qq-login-prompt", iconUser, "登录 QQ 音乐", true).OnClick(func() {
 			h.openLogin()
-		}
+		})
 	})
 }
 
@@ -2037,9 +2159,10 @@ func (h *Home) favorite(tr pluginapi.Track, liked bool) {
 	go func() {
 		err := h.state.SetFavorite(ctx, &tr, liked)
 		h.postResult(ctx, func() {
+			h.favoriteChanged()
 			if err != nil {
 				h.host.Toast("操作失败，请稍后再试")
-				h.host.Invalidate()
+				h.refreshPage()
 				return
 			}
 			h.mu.Lock()
@@ -2064,7 +2187,7 @@ func (h *Home) favorite(tr pluginapi.Track, liked bool) {
 				h.liked = out
 			}
 			h.mu.Unlock()
-			h.host.Invalidate()
+			h.refreshPage()
 		})
 	}()
 }
@@ -2073,71 +2196,78 @@ func (h *Home) trackMenu(m *ui.Menu, tr *pluginapi.Track, _ int64) {
 	if tr == nil {
 		return
 	}
-	if m.Item("复制歌名").Chosen() {
+	m.Item("复制歌名").OnClick(func() {
 		h.host.CopyText(tr.Name)
-	}
-	if m.Item("复制歌名和歌手").Chosen() {
+	})
+	m.Item("复制歌名和歌手").OnClick(func() {
 		h.host.CopyText(tr.Name + " - " + tr.ArtistNames())
-	}
+	})
 	m.Separator()
-	if m.Item("复制链接").Chosen() {
+	m.Item("复制链接").OnClick(func() {
 		h.host.CopyText("https://y.qq.com/n/ryqq/songDetail/" + tr.Ref)
-	}
+	})
 	for _, ar := range tr.Artists {
-		if ar.ID != 0 && m.Item("查看歌手："+ar.Name).Chosen() {
-			h.Open(Route{Page: PageArtist, ID: ar.ID})
+		if ar.ID != 0 {
+			m.Item("查看歌手：" + ar.Name).OnClick(func() {
+				h.Open(Route{Page: PageArtist, ID: ar.ID})
+			})
 		}
 	}
-	if tr.Album.ID != 0 && m.Item("查看专辑："+tr.Album.Name).Chosen() {
-		h.Open(Route{Page: PageAlbum, ID: tr.Album.ID})
+	if tr.Album.ID != 0 {
+		m.Item("查看专辑：" + tr.Album.Name).OnClick(func() {
+			h.Open(Route{Page: PageAlbum, ID: tr.Album.ID})
+		})
 	}
 	if h.state.Profile() == nil {
 		return
 	}
 	m.Separator()
 	m.Submenu("添加到歌单", func(sub *ui.Menu) {
-		if sub.Item("新建歌单…").Chosen() {
-			h.nameOpen, h.name, h.editing, h.pending, h.nameErr = true, "", nil, []pluginapi.Track{*tr}, ""
-		}
+		sub.Item("新建歌单…").OnClick(func() {
+			h.name, h.editing, h.pending, h.nameErr = "", nil, []pluginapi.Track{*tr}, ""
+			h.refreshPlaylistDialog()
+			h.nameOpen.Set(true)
+		})
 		for _, pl := range h.state.Playlists() {
 			pl := pl
 			if pl.SpecialType == 5 || h.route.Page == PagePlaylist && h.route.ID == pl.ID {
 				continue
 			}
-			if sub.Item(pl.Name).Chosen() {
+			sub.Item(pl.Name).OnClick(func() {
 				h.requestAddToPlaylist(pl.ID, *tr)
-			}
+			})
 		}
 	})
 	if h.route.Page == PagePlaylist && backend.OwnedPlaylist(h.route.ID) {
 		m.Separator()
-		if m.Item("从歌单中删除").Chosen() {
+		m.Item("从歌单中删除").OnClick(func() {
 			h.removeFromPlaylist(h.route.ID, tr.ID)
-		}
+		})
 	}
 }
 
 func (h *Home) Started(tr *pluginapi.Track) { h.started(tr) }
 
-func (h *Home) Settings(c *ui.Context) {
-	t := c.Theme()
-	ui.Scroll(c).Fill().Padding(24, 28, 32, 28).Gap(8).Children(func() {
-		ui.Text(c, "QQ 音乐").FontSize(12).FontWeight(600).TextColor(t.TextMuted).Margin(14, 4, 4, 4)
-		ui.Column(c).Radius(12).Background(t.Background).Border(1, t.Border).Padding(12, 16).Gap(8).Children(func() {
+func (h *Home) Settings() {
+	ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(24, 28, 32, 28), style.Gap(8)).Children(func() {
+		ui.Text("QQ 音乐").Style(style.FontSize(12), style.FontWeight(600), style.TextColor(style.Palette.TextMuted), style.Margin(14, 4, 4, 4))
+		ui.Column().Style(style.Radius(12), style.Background(style.Palette.Background), style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Padding(12, 16), style.Gap(8)).Children(func() {
 			name := "未登录"
 			if p := h.state.Profile(); p != nil {
 				name = p.Nickname
 			}
-			ui.Text(c, name).FontSize(13.5).FontWeight(500)
+			ui.Text(name).Style(style.FontSize(13.5), style.FontWeight(500))
 			if h.state.Profile() == nil {
-				if actionPill(c, "qq-settings-login", iconUser, "登录 QQ 音乐", true).Clicked() {
+				actionPill("qq-settings-login", iconUser, "登录 QQ 音乐", true).OnClick(func() {
 					h.openLogin()
-				}
-			} else if actionPill(c, "qq-settings-logout", iconSignOut, "退出登录", false).Clicked() {
-				backend.Logout()
-				h.signedIn(nil)
+				})
+			} else {
+				actionPill("qq-settings-logout", iconSignOut, "退出登录", false).OnClick(func() {
+					backend.Logout()
+					h.signedIn(nil)
+				})
 			}
 		})
-		h.desktopSettings(c)
+		h.desktopSettings()
 	})
 }

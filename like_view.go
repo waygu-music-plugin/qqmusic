@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/waygu-music-plugin/sdk/pluginapi"
@@ -12,51 +13,69 @@ import (
 // likeButton is a heart that likes tr: filled in red once liked. Liking
 // pops it in on a spring while a ring swells around it and confetti flies
 // out; unliking lets it give a little.
-func (h *Home) likeButton(c *ui.Context, tr *pluginapi.Track, size float32, color ui.Color) ui.Element {
-	liked := h.state.Liked(tr.ID)
-	icon, label := iconHeart, "喜欢"
-	if liked {
-		icon, color, label = iconHeartFill, h.pal.like, "取消喜欢"
+func (h *Home) likeButton(tr *pluginapi.Track, size float32, color s.Color) ui.Element {
+	c := ui.Current()
+	wrap := ui.Box().Style(s.Align(s.Center), s.Justify(s.Center))
+	state := func() bool {
+		h.favoritesRevision().Get()
+		return h.isFavorite(tr)
 	}
-	// The burst goes on a wrapper, which the heart's pop does not scale.
-	wrap := ui.Box(c).Center()
-	var b ui.Element
-	wrap.Children(func() { b = iconButton(c, icon, size, color, label) })
-	scale := b.AnimateTo("pop", 1, ui.Animation{Spring: ui.SpringOptions{Duration: 550 * time.Millisecond, Bounce: 0.55}})
-	b.Scale(scale, scale)
-	burst := ui.Local(wrap, "burst", func() time.Time { return time.Time{} })
-	if b.Clicked() {
-		switch {
-		case liked:
-			b.Jump("pop", 0.8)
-		default:
-			b.Jump("pop", 0.2)
-			*burst = c.Now()
+	liked := ui.NewSignal(state())
+	ui.Watch(h.favoritesRevision().Get, func(_, _ uint64) { liked.Set(state()) })
+	scale := ui.NewAnimated(1, ui.Animation{Spring: ui.SpringOptions{Duration: 550 * time.Millisecond, Bounce: .55}})
+	burst := time.Time{}
+	wrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if !burst.IsZero() && drawBurst(p, r, size, p.Now().Sub(burst), h.pal.accent) {
+			p.RepaintNext()
 		}
-		h.favorite(*tr, !liked)
-	}
-	if !burst.IsZero() {
-		start, accent := *burst, h.pal.accent
-		wrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			if drawBurst(p, r, size, p.Now().Sub(start), accent) {
-				p.AnimationFrame()
+	})
+	wrap.Children(func() {
+		ui.DynamicOn(liked.Get, func(liked bool) {
+			icon, label, tint := iconHeart, "喜欢", color
+			if liked {
+				icon, label, tint = iconHeartFill, "取消喜欢", h.pal.like
 			}
+			iconButton(icon, size, tint, label).Style(s.Scale(scale.Get)).OnClick(func() {
+				pressed := !liked
+				if pressed {
+					scale.Jump(.2)
+					burst = c.Now()
+					wrap.Repaint()
+				} else {
+					scale.Jump(.8)
+				}
+				scale.Set(1)
+				h.setFavoriteTrack(*tr, pressed)
+			})
 		})
-	}
+	})
 	return wrap
 }
 
+func (h *Home) favoritesRevision() *ui.Signal[uint64] {
+	if h.favoriteView == nil {
+		h.favoriteView = ui.NewSignal(uint64(0))
+	}
+	return h.favoriteView
+}
+
+func (h *Home) favoriteChanged() {
+	if h.favoriteView != nil {
+		h.favoriteView.Update(func(v uint64) uint64 { return v + 1 })
+	}
+}
+
 // burstColors are the confetti's colors, around the heart's red.
-var burstColors = []ui.Color{
-	ui.Hex("#ff4d6d"), ui.Hex("#ff9f1c"), ui.Hex("#ffd166"),
-	ui.Hex("#c77dff"), ui.Hex("#4cc9f0"), ui.Hex("#ff70a6"),
+var burstColors = []s.Color{
+	s.Hex("#ff4d6d"), s.Hex("#ff9f1c"), s.Hex("#ffd166"),
+	s.Hex("#c77dff"), s.Hex("#4cc9f0"), s.Hex("#ff70a6"),
 }
 
 const burstTime = 750 * time.Millisecond
 
 // drawBurst draws the burst of a heart of size in r, at elapsed since the
 // like, and reports whether it goes on.
-func drawBurst(p *ui.Painter, r ui.Rect, size float32, elapsed time.Duration, accent ui.Color) bool {
+func drawBurst(p *ui.Painter, r ui.Rect, size float32, elapsed time.Duration, accent s.Color) bool {
 	t := float32(elapsed) / float32(burstTime)
 	if t >= 1 || t < 0 {
 		return false
@@ -95,3 +114,7 @@ func drawBurst(p *ui.Painter, r ui.Rect, size float32, elapsed time.Duration, ac
 	}
 	return true
 }
+
+func (h *Home) isFavorite(tr *pluginapi.Track) bool { return h.state.Liked(tr.ID) }
+
+func (h *Home) setFavoriteTrack(tr pluginapi.Track, liked bool) { h.favorite(tr, liked) }

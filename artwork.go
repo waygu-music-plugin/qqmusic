@@ -3,24 +3,13 @@ package qqmusic
 import (
 	"math"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
+	"github.com/waygu-music-plugin/sdk/pluginapi"
 )
 
-func (h *Home) coverBitmap(url string) *ui.Bitmap {
-	return bitmap(h.host.DecodedArtwork(url, 240, false))
-}
-
-func (h *Home) artworkBackdrop(url string) *ui.Bitmap {
-	if art := h.host.DecodedArtwork(url, 600, true); art != nil {
-		return art.Blurred()
-	}
-	return nil
-}
-
-func (h *Home) artworkColors(url string) (deep, rich, glow ui.Color, ready bool) {
-	art := h.host.DecodedArtwork(url, 600, false)
+func artworkColors(art pluginapi.DecodedArtwork) (deep, rich, glow style.Color, ready bool) {
 	if art == nil || art.Failed() {
-		return ui.Color{}, ui.Color{}, ui.Color{}, false
+		return style.Color{}, style.Color{}, style.Color{}, false
 	}
 	hue, sat := 356.0, 0.74
 	tint := art.Tint()

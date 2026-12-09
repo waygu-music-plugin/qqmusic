@@ -1,17 +1,18 @@
 package qqmusic
 
 import (
-	"math"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/waygu-music-plugin/sdk/pluginapi"
+	"github.com/waygu-music-plugin/sdk/pluginapi/artwork"
 	"github.com/waygu-music-plugin/sdk/pluginapi/lyrics"
 )
 
-var white = ui.RGB(255, 255, 255)
+var white = style.RGB(255, 255, 255)
 
 var npSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 450 * time.Millisecond, Bounce: 0.08}}
 
@@ -21,236 +22,276 @@ const npSettle = 600 * time.Millisecond
 // npState tracks Now Playing opening and closing, and reports whether it is
 // open and whether it has come to rest, open or closed. Call it once a
 // build, before the window's content.
-func (view *Home) npState(c *ui.Context) (open, settled bool) {
-	open = view.nowPlaying && view.host.Playback().Current() != nil
-	now := c.Now()
-	if !open {
-		view.fullscreen.restore()
-	}
-	if open != view.npOpen {
-		view.npOpen, view.npChangedAt = open, now
-		// A build once it is at rest: to stop painting what it covers, or
-		// itself once gone.
-		c.After(npSettle)
-		// The window buttons light over its dark backdrop, and as the
-		// theme over the pages (Windows).
-		buttons := mygo.ThemeSystem
-		if open {
-			buttons = mygo.ThemeDark
+// playingScene keeps the library mounted until Now Playing covers it and
+// mounts the library again as soon as Now Playing starts closing.
+func (view *Home) playingScene(pl pluginapi.PlaybackControls) (shown, library *ui.Signal[bool]) {
+	c := ui.Current()
+	isOpen := func() bool { return view.nowPlayingSignal().Get() && pl.Current() != nil }
+	open := ui.Untrack(isOpen)
+	shown, library = ui.NewSignal(open), ui.NewSignal(!open)
+	var stop func()
+	sync := func(open bool) {
+		view.npOpen = open
+		if stop != nil {
+			stop()
+			stop = nil
 		}
-		view.host.SetMainWindowButtonsTheme(buttons)
+		if open {
+			shown.Set(true)
+			view.host.SetMainWindowButtonsTheme(mygo.ThemeDark)
+			stop = c.After(npSettle, func() { library.Set(false) })
+		} else {
+			view.fullscreen.restore()
+			view.host.SetMainWindowButtonsTheme(mygo.ThemeSystem)
+			library.Set(true)
+			stop = c.After(npSettle, func() { shown.Set(false) })
+		}
 	}
-	return open, now.Sub(view.npChangedAt) >= npSettle
-}
-
-// nowPlayingLayer holds Now Playing over the whole window, rising into
-// view as it opens and sinking away as it closes. The layer moves itself,
-// staying on top all the way, rather than leaving as an exit transition
-// would, under the rest of the window: that would show it going over the
-// sidebar's material while the page above it hid it at once. Its pose
-// moves it in frames that only paint, building nothing.
-func (view *Home) nowPlayingLayer(c *ui.Context, open, settled bool) {
-	layer := ui.Box(c.Key("now-playing-layer")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
-	pose := ui.Pose{Y: 60, Fade: 1}
 	if open {
-		pose = ui.Pose{}
+		sync(true)
 	}
-	layer.AnimatePose(pose, npSpring)
-	if !open && settled || view.host.Playback().Current() == nil {
-		// Closed: nothing to paint or click.
-		layer.Invisible()
-		view.queueAt, view.wallState.track = -1, 0
-		return
-	}
-	if !open {
-		// On its way out, the window under it takes the clicks.
-		layer.PassThrough()
-	}
-	layer.Children(func() { view.nowPlayingView(c) })
+	ui.Watch(isOpen, func(open, _ bool) { sync(open) })
+	ui.OnCleanup(func() {
+		if stop != nil {
+			stop()
+		}
+	})
+	return shown, library
 }
 
-// nowPlayingView fills the window with what plays: its cover over a slow
-// drift of its own colors, the controls, and lyrics that follow the song.
-func (view *Home) nowPlayingView(c *ui.Context) {
+// nowPlayingLayer holds its place above the library during the closing spring.
+func (view *Home) nowPlayingLayer(shown *ui.Signal[bool]) {
 	pl := view.host.Playback()
-	tr := pl.Current()
-	view.commentsFor(tr)
-	w, h := c.Size()
-	art := view.host.DecodedArtwork(tr.Album.PicURL, 600, true)
-	// The colors stay the last song's while its cover loads, rather than
-	// going gray between the two.
-	shown := art
-	if art == nil && tr.Album.PicURL != "" {
-		shown = view.npArt
-	}
-	view.npArt = shown
-	tint := ui.RGB(120, 120, 130)
-	if shown != nil && !shown.Failed() {
-		tint = shown.Tint()
-	}
-	accent := tint.Mix(white, 0.45)
-
-	root := ui.Box(c.Key("now-playing")).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-		Background(ui.Hex("#0b0b0d")).TextColor(white)
-	// The pointer is over the view whenever it is in the window.
-	pointerIn := root.Hovered()
-	root.Children(func() {
-		view.backdrop(c, shown, tint)
-		// Over the backdrop, which is positioned too: positioned elements
-		// paint over those in the flow.
-		ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Children(func() { view.nowPlayingBody(c, tr, art, accent, w, h, pointerIn) })
+	isOpen := func() bool { return view.nowPlayingSignal().Get() && pl.Current() != nil }
+	y := ui.AnimateTo(func() float32 {
+		if isOpen() {
+			return 0
+		}
+		return 60
+	}, npSpring)
+	opacity := ui.AnimateTo(func() float32 {
+		if isOpen() {
+			return 1
+		}
+		return 0
+	}, npSpring)
+	layer := ui.Box().Key("now-playing-layer").Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), ui.LivePose(ui.AnimatedPose{Y: y}), ui.LiveOpacity(opacity)).
+		PassThrough(func() bool { return !isOpen() })
+	layer.Children(func() {
+		ui.Show(shown, func() {
+			ui.Show(func() bool { return pl.Current() != nil }, view.nowPlayingView)
+		}, func() {
+			view.wallState.track = 0
+			view.backdropCache = backdropCache{}
+		})
 	})
 }
 
-func (view *Home) nowPlayingBody(c *ui.Context, tr *pluginapi.Track, art pluginapi.DecodedArtwork, accent ui.Color, w, h float32, pointerIn bool) {
+// nowPlayingView fills the window with the song, its artwork and the chosen pane.
+func (view *Home) nowPlayingView() {
+	c := ui.Current()
 	pl := view.host.Playback()
+	// Keep the scene mounted while tracks change. Only the cover subscription
+	// follows the cover URL; the wall keeps its tiles and drag state.
+	art := ui.NewSignal[pluginapi.DecodedArtwork](nil)
+	shown := ui.NewSignal[pluginapi.DecodedArtwork](nil)
+	tint := ui.NewMemo(func() style.Color {
+		if cover := shown.Get(); cover != nil && !cover.Failed() {
+			return cover.Tint()
+		}
+		return style.RGB(120, 120, 130)
+	})
+	accent := func() style.Color { return tint.Get().Mix(white, .45) }
 
-	if view.npPane != paneQueue {
-		view.queueAt = -1
-	}
-	if view.npPane != paneWall {
-		view.wallState.track = 0
-	}
-	{
-		// The top strip drags the window; the chevron closes the view,
-		// showing only while the pointer is in the window, as the pane tabs do.
-		ui.Row(c).Height(topBar(c)).Justify(ui.Center).AlignItems(ui.Center).DragWindow().Children(func() {
-			reveal(ui.Box(c.Key("close-reveal")), pointerIn).Children(func() {
-				if iconButton(c.Key("close"), iconDown, 22, white.Alpha(0.7), "关闭").Clicked() {
-					view.nowPlaying = false
+	root := ui.Box().Key("now-playing").Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0), style.Background(style.Hex("#0b0b0d")), style.TextColor(white))
+	pointerIn := ui.NewSignal(false)
+	root.OnHover(pointerIn.Set)
+	hidden := c.WindowHidden()
+	ui.Watch(hidden.Get, func(hidden, _ bool) {
+		if hidden {
+			shown.Set(nil)
+		}
+	})
+	root.Children(func() {
+		ui.DynamicOn(func() string {
+			if tr := pl.Current(); tr != nil {
+				return tr.Album.PicURL
+			}
+			return ""
+		}, func(url string) {
+			read := pluginapi.DecodedArtworkView(view.host, url, 600, true, root)
+			apply := func(cover pluginapi.DecodedArtwork) {
+				art.Set(cover)
+				if cover != nil || url == "" {
+					shown.Set(cover)
+				}
+			}
+			apply(ui.Untrack(read))
+			ui.Watch(read, func(cover, _ pluginapi.DecodedArtwork) { apply(cover) })
+		})
+		view.backdrop(shown.Get, tint.Get)
+		ui.Column().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).Children(func() {
+			applyTrack := func(tr *pluginapi.Track) {
+				if tr != nil {
+					view.commentsFor(tr)
+				}
+			}
+			applyTrack(ui.Untrack(pl.Current))
+			ui.Watch(pl.Current, func(tr, _ *pluginapi.Track) { applyTrack(tr) })
+			view.nowPlayingBody(art.Get, accent, c.Size(), pointerIn.Get)
+		})
+	})
+}
+
+func (view *Home) nowPlayingBody(art func() pluginapi.DecodedArtwork, accent func() style.Color, size ui.Reader[ui.Size], pointerIn func() bool) {
+	pl := view.host.Playback()
+	width := func() float32 { return size.Get().Width }
+	height := func() float32 { return size.Get().Height }
+	paneKind := view.playingPane()
+	isStage := func() bool { return paneKind.Get() == paneStage }
+	ui.Row().Style(style.Height(topBar()), style.Justify(style.Center), style.Align(style.Center)).DragWindow().Children(func() {
+		reveal(ui.Box().Key("close-reveal"), pointerIn).Children(func() {
+			iconButton(iconDown, 22, white.Alpha(.7), "关闭").OnClick(func() { view.setNowPlaying(false) })
+		})
+	})
+	view.fullscreen.button(width, pointerIn, func() bool { return paneKind.Get() == paneLyrics || isStage() })
+	reveal(npTabsRow(width), pointerIn).Children(func() {
+		view.paneTabs()
+		ui.Show(isStage, view.stageStyleButton)
+	})
+	ui.DynamicOn(func() int {
+		switch paneKind.Get() {
+		case paneStage:
+			return paneStage
+		case paneWall:
+			return paneWall
+		default:
+			return paneLyrics
+		}
+	}, func(mode int) {
+		if mode == paneWall {
+			view.wallPane(art, accent, width, height)
+			return
+		}
+		if mode == paneStage {
+			ui.DynamicOn(pl.Current, func(tr *pluginapi.Track) {
+				if tr != nil {
+					view.stage(tr, ui.Untrack(accent))
+					view.stageBar(tr, art, accent)
 				}
 			})
-		})
-		view.fullscreen.button(c, w, pointerIn, view.npPane == paneLyrics || view.npPane == paneStage)
-		if view.npPane == paneStage {
-			// The stage takes the whole view: the lyrics are the show, the
-			// controls a slim bar at the foot.
-			reveal(npTabsRow(c, w), pointerIn).Children(func() {
-				view.paneTabs(c)
-				view.stageStyleButton(c)
-			})
-			view.stage(c, tr, accent)
-			view.stageBar(c, tr, art, accent)
 			return
 		}
-		if view.npPane == paneWall {
-			// The wall takes the whole view too, under the song playing.
-			view.wallPane(c, tr, art, accent, w, h, pointerIn)
-			return
-		}
+		view.nowPlayingDetails(art, accent, width, height, paneKind.Get)
+	})
+}
 
-		side := float32(math.Min(float64(w)*0.36, 440))
-		// The cover leaves room above it for the tabs, starting as far
-		// under them as the wall's song does.
-		coverSize := min(side, h-436)
-		// The column is as wide as the cover, for the cover, what plays
-		// and the tabs over it to start at one edge, but wide enough for
-		// the controls.
-		side = max(coverSize, 280)
-		padX := npSideX(w)
-		reveal(npTabsRow(c, w), pointerIn).Children(func() { view.paneTabs(c) })
-		ui.Row(c).Grow(1).Padding(0, padX, 44, padX).Gap(72).AlignItems(ui.Stretch).Children(func() {
-			var coverTop float32
-			ui.Column(c).Width(side).Justify(ui.Center).Gap(0).Children(func() {
-				coverTop = ui.Box(c.Key("cover-top")).Height(0).LayoutBounds().Y
-				view.npCover(c, tr, art, coverSize)
-
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Margin(36, 0, 18, 0).Children(func() {
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(4).Children(func() {
-						if r := pl.Radio(); r != "" {
-							view.radioChip(c, r)
-						}
-						ui.Text(c, tr.Name).FontSize(22).FontWeight(700).LetterSpacing(-0.3).SingleLine()
-						view.artistLinks(c, tr, white.Alpha(0.6), white, true).FontSize(15).SingleLine()
+func (view *Home) nowPlayingDetails(art func() pluginapi.DecodedArtwork, accent func() style.Color, width, height func() float32, paneKind func() int) {
+	pl := view.host.Playback()
+	coverSize := func() float32 { return max(1, min(width()*.36, 440, height()-436)) }
+	side := func() float32 { return max(coverSize(), 280) }
+	padding := style.Dynamic(func() style.Attr {
+		x := npSideX(width())
+		return style.Padding(0, x, 44, x)
+	})
+	position := playbackPosition(pl)
+	ui.Row().Style(style.Grow(1), padding, style.Gap(72), style.Align(style.Stretch)).Children(func() {
+		var coverColumn ui.Element
+		ui.Column().Style(style.Width(side), style.Justify(style.Center)).Children(func() {
+			coverColumn = ui.Column()
+			coverColumn.Children(func() {
+				view.nowPlayingCover(art, coverSize)
+				ui.DynamicOn(pl.Current, func(tr *pluginapi.Track) {
+					if tr == nil {
+						return
+					}
+					ui.Row().Style(style.Gap(8), style.Align(style.Center), style.Margin(36, 0, 18, 0)).Children(func() {
+						ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(4)).Children(func() {
+							ui.DynamicOn(pl.Radio, func(name string) {
+								if name != "" {
+									view.radioChip(name)
+								}
+							})
+							ui.Text(tr.Name).Style(style.FontSize(22), style.FontWeight(700), style.LetterSpacing(-.3), style.SingleLine(true))
+							view.artistLinks(tr, white.Alpha(.6), white, true).Style(style.FontSize(15), style.SingleLine(true))
+						})
+						view.likeButton(tr, 22, white.Alpha(.7))
+						view.songMenu(tr, 22, white.Alpha(.7)).Style(style.Margin(0, -8, 0, 0))
 					})
-					view.likeButton(c.Key("like"), tr, 22, white.Alpha(0.7))
-					view.songMenu(c.Key("more"), tr, 22, white.Alpha(0.7)).Margin(0, -8, 0, 0)
 				})
-				view.scrubber(c.Key("np-scrub"), &view.npScrub, white.Alpha(0.18), white.Alpha(0.9), 16, accent.Mix(white, 0.35))
-				// As tall with the quality's badge as without it: the badge goes
-				// while the next song loads, and the column would move with it.
-				ui.Row(c).Height(16).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, clock(pl.Position())).FontSize(11).FontFeatures("tnum").TextColor(white.Alpha(0.5))
-					ui.Spacer(c)
-					qualityBadge(c, pl.Stream())
-					ui.Spacer(c)
-					status := "-" + clock(pl.Duration()-pl.Position())
-					if pl.Loading() {
-						status = "正在缓冲…"
-					}
-					ui.Text(c, status).FontSize(11).FontFeatures("tnum").TextColor(white.Alpha(0.5))
+				view.scrubber(&view.npScrub, white.Alpha(.18), white.Alpha(.9), 16, ui.Untrack(accent).Mix(white, .35))
+				ui.Row().Style(style.Height(16), style.Align(style.Center)).Children(func() {
+					clockStyle := style.Of(style.FontSize(11), style.FontFeatures("tnum"), style.TextColor(white.Alpha(.5)))
+					ui.Text(func() string { return clock(position.Get()) }).Style(clockStyle)
+					ui.Spacer()
+					ui.DynamicOn(func() string {
+						if stream := pl.Stream(); stream != nil {
+							return stream.Level
+						}
+						return ""
+					}, qualityBadge)
+					ui.Spacer()
+					ui.Text(func() string {
+						if pl.Loading() {
+							return "正在缓冲…"
+						}
+						return "-" + clock(pl.Duration()-position.Get())
+					}).Style(clockStyle)
 				})
-				ui.Box(c).Margin(14, 0, 18, 0).Children(func() {
-					view.transport(c, white, white.Alpha(0.45), accent, 28)
+				ui.Box().Style(style.Margin(14, 0, 18, 0)).Children(func() {
+					view.transport(white, white.Alpha(.45), ui.Untrack(accent), 28)
 				})
-				ui.Row(c).Justify(ui.Center).Children(func() {
-					view.volumeSlider(c, white.Alpha(0.7), white.Alpha(0.18), 180)
+				ui.Row().Style(style.Justify(style.Center)).Children(func() {
+					view.volumeSlider(white.Alpha(.7), white.Alpha(.18), 180)
 				})
-			})
-
-			pane := ui.Column(c.Key("pane")).Grow(1).Basis(0).MinWidth(0)
-			pane.Children(func() {
-				// The pane starts level with the cover beside it, but below the
-				// tabs, which start level with the pane's top: they come and go
-				// with the pointer, so they sit out of the flow, never over it.
-				b := pane.LayoutBounds()
-				if b.H > 0 && coverTop > 0 {
-					if top := max(coverTop-b.Y, npTabsHeight+8); top != view.npPaneTop {
-						view.npPaneTop = top
-						c.AnimationFrame()
-					}
-				} else {
-					c.AnimationFrame() // not laid out yet: the next frame places it
-				}
-				ui.Box(c).Height(view.npPaneTop)
-				switch view.npPane {
-				case paneLyrics:
-					view.lyricsPane(c, tr, h)
-				case paneComments:
-					view.commentsPane(c, tr)
-				default:
-					view.queuePane(c)
-				}
 			})
 		})
-	}
+		pane := ui.Column().Key("pane").Style(style.Grow(1), style.Basis(0), style.MinWidth(0))
+		pane.Children(func() {
+			paneSize, coverSize := pane.Size(), coverColumn.Size()
+			ui.Box().Style(style.Height(func() float32 {
+				return max((paneSize.Get().Height-coverSize.Get().Height)/2, npTabsHeight+8)
+			}))
+			ui.DynamicOn(pl.Current, func(tr *pluginapi.Track) {
+				if tr == nil {
+					return
+				}
+				ui.DynamicOn(paneKind, func(kind int) {
+					switch kind {
+					case paneLyrics:
+						view.lyricsPane(tr, height)
+					case paneComments:
+						view.commentsPane(tr)
+					default:
+						view.queuePane()
+					}
+				})
+			})
+		})
+	})
 }
 
-// npMaxWidth is how wide the cover and the pane beside it go, at most.
-const npMaxWidth = 1280
+// npSideX keeps the cover and the pane together on wide windows.
+func npSideX(w float32) float32 { return max(72, (w-1280)/2) }
 
-// npSideX is how far in from the sides of a view w wide the cover and the
-// pane beside it are: in a wide window they keep together in the middle,
-// rather than the pane taking all the width the cover leaves.
-func npSideX(w float32) float32 {
-	return max(72, (w-npMaxWidth)/2)
-}
-
-// npTabsHeight is how tall the row of Now Playing's tabs is, for what is
-// under it to start below it.
 const npTabsHeight = 28
 
-// npTabsRow is the row of Now Playing's tabs, in the same place for every
-// pane, so that they stay put going from one to another: at the top, level
-// with the cover's left. They start from the left, so that only the last,
-// the comments, moves as its count changes.
-func npTabsRow(c *ui.Context, w float32) ui.Element {
-	return ui.Row(c.Key("tabs")).Absolute().Top(topBar(c)).Left(npSideX(w)).Height(npTabsHeight).Gap(6).AlignItems(ui.Center)
+func npTabsRow(width func() float32) ui.Element {
+	return ui.Row().Key("tabs").Style(style.Position(style.Absolute), style.Top(topBar()),
+		style.Left(func() float32 { return npSideX(width()) }), style.Height(npTabsHeight), style.Gap(6), style.Align(style.Center))
 }
 
-// reveal fades e in while the pointer is in the window, and out when it
-// leaves.
-func reveal(e ui.Element, shown bool) ui.Element {
-	pose := ui.Pose{Fade: 1}
-	if shown {
-		pose = ui.Pose{}
-	}
-	return e.AnimatePose(pose, ui.Animation{Duration: 200 * time.Millisecond})
+// reveal fades the chrome without moving other content.
+func reveal(el ui.Element, shown func() bool) ui.Element {
+	opacity := ui.AnimateTo(func() float32 {
+		if shown() {
+			return 1
+		}
+		return 0
+	}, ui.Animation{Duration: 200 * time.Millisecond})
+	return el.Style(style.Opacity(opacity.Get))
 }
 
-// lyricsPaneChosen is the pane of lyrics the listener chose last: what
-// the app starts on, before the player is made. Now Playing shows an
-// episode's in place of either.
 func (view *Home) lyricsPaneChosen() int {
 	if view.settings.LyricsStage {
 		return paneStage
@@ -258,7 +299,6 @@ func (view *Home) lyricsPaneChosen() int {
 	return paneLyrics
 }
 
-// The panes of Now Playing.
 const (
 	paneLyrics = iota
 	paneQueue
@@ -267,378 +307,371 @@ const (
 	paneComments
 )
 
-// npTab is a tab of Now Playing: its pane, and what it says.
 type npTab struct {
 	pane  int
 	label string
 }
 
-// npTabs returns the tabs of Now Playing, in order, for what plays: ⌘1
-// chooses the first, ⌘2 the second, and on.
 func (view *Home) npTabs() []npTab {
 	return []npTab{{paneLyrics, "歌词"}, {paneStage, "律动"}, {paneQueue, "待播清单"}, {paneWall, "选歌"}, {paneComments, "评论"}}
 }
 
-func (view *Home) paneTabs(c *ui.Context) {
-	for _, t := range view.npTabs() {
-		label := t.label
-		if t.pane == paneComments {
-			label = view.commentsTab()
-		}
-		view.paneTab(c, t.pane, label)
+func (view *Home) playingPane() *ui.Signal[int] {
+	if view.npPaneView == nil {
+		view.npPaneView = ui.NewSignal(view.npPane)
 	}
+	return view.npPaneView
 }
 
-// choosePane shows pane i in Now Playing, remembering lyrics or the stage,
-// whichever was chosen, for the next song.
 func (view *Home) choosePane(i int) {
 	view.npPane = i
+	view.playingPane().Set(i)
 	if (i == paneLyrics || i == paneStage) && view.settings.LyricsStage != (i == paneStage) {
 		view.settings.LyricsStage = i == paneStage
 		view.savePresentation()
 	}
 }
 
-// radioChip says which radio plays, over the title: a click on it, or on
-// its cross, leaves the radio, playing on the song.
-func (view *Home) radioChip(c *ui.Context, name string) {
+func (view *Home) paneTabs() {
+	for _, t := range view.npTabs() {
+		selected := func() bool { return view.playingPane().Get() == t.pane }
+		btn := ui.ButtonBase().Key(t.pane).Style(style.Padding(6, 14), style.Radius(999)).FocusRing(false).Label(t.label)
+		hover := ui.NewSignal(false)
+		btn.OnHover(hover.Set)
+		background := ui.AnimateColorTo(func() style.Color {
+			if selected() {
+				return white.Alpha(.14)
+			}
+			if hover.Get() {
+				return white.Alpha(.06)
+			}
+			return style.Transparent
+		}, ui.Animation{Duration: 120 * time.Millisecond})
+		fg := func() style.Color {
+			if selected() {
+				return white
+			}
+			return white.Alpha(.55)
+		}
+		btn.Style(style.Background(background.Get)).Children(func() {
+			ui.Text(t.label).Style(style.FontSize(13), style.FontWeight(600), style.TextColor(fg))
+			if t.pane == paneComments {
+				rollCount(view.commentCount, fg)
+			}
+		})
+		btn.OnClick(func() { view.choosePane(t.pane) })
+	}
+}
+
+func (view *Home) radioChip(name string) {
 	icon, exit := iconRadio, "退出私人 FM"
 	if name == heartRadio {
 		icon, exit = iconHeartFill, "退出心动模式"
 	}
-	chip := ui.ButtonBase(c.Key("radio-chip")).Gap(5).Padding(3, 6, 3, 8).Margin(0, 0, 4, -8).Radius(999).
-		AlignItems(ui.Center).AlignSelf(ui.Start).FocusRing(false).Label(exit).Tooltip(exit)
-	bg, fg, cross := ui.Transparent, white.Alpha(0.6), float32(0.5)
-	if chip.Hovered() {
-		bg, fg, cross = white.Alpha(0.12), white.Alpha(0.85), 1
-	}
-	chip.Background(chip.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond})).TextColor(fg)
+	chip := ui.ButtonBase().Key("radio-chip").Style(style.Gap(5), style.Padding(3, 6, 3, 8),
+		style.Margin(0, 0, 4, -8), style.Radius(999), style.Align(style.Center), style.AlignSelf(style.Start),
+		style.TextColor(white.Alpha(.6)), style.Hover(style.Background(white.Alpha(.12)), style.TextColor(white.Alpha(.85))),
+	).FocusRing(false).Label(exit).Tooltip(exit)
 	chip.Children(func() {
-		ui.Icon(c, icon).Size(12, 12)
-		ui.Text(c, radioLabel(name)).FontSize(11.5).FontWeight(700).LetterSpacing(0.3)
-		ui.Icon(c, iconX).Size(11, 11).Opacity(cross)
+		ui.Icon(icon).Style(style.Width(12), style.Height(12))
+		ui.Text(radioLabel(name)).Style(style.FontSize(11.5), style.FontWeight(700), style.LetterSpacing(.3))
+		ui.Icon(iconX).Style(style.Width(11), style.Height(11), style.Opacity(.5), style.GroupHover(style.Opacity(1)))
 	})
-	if chip.Clicked() {
-		view.exitRadio()
-	}
+	chip.OnClick(view.exitRadio)
 }
 
-// qualityBadge marks a lossless stream, as it plays.
-func qualityBadge(c *ui.Context, st *pluginapi.Stream) {
-	if st == nil || st.Level != "lossless" && st.Level != "hires" {
+func qualityBadge(level string) {
+	var label string
+	switch level {
+	case "lossless":
+		label = "无损"
+	case "hires":
+		label = "Hi-Res"
+	default:
 		return
 	}
-	label := "无损"
-	if st.Level == "hires" {
-		label = "Hi-Res"
-	}
-	ui.Text(c, label).FontSize(9.5).FontWeight(800).LetterSpacing(0.6).TextColor(ui.Hex("#f5d58a")).
-		Padding(1, 6).Radius(4).Border(1, ui.Hex("#f5d58a").Alpha(0.55))
+	color := style.Hex("#f5d58a")
+	ui.Text(label).Style(style.FontSize(9.5), style.FontWeight(800), style.LetterSpacing(.6),
+		style.TextColor(color), style.Padding(1, 6), style.Radius(4), style.BorderWidth(1), style.BorderColor(color.Alpha(.55)))
 }
 
-// stageBar is the slim bar along the foot of the stage: what plays, where
-// it is, and the controls.
-func (view *Home) stageBar(c *ui.Context, tr *pluginapi.Track, art pluginapi.DecodedArtwork, accent ui.Color) {
+func (view *Home) stageBar(tr *pluginapi.Track, art func() pluginapi.DecodedArtwork, accent func() style.Color) {
 	pl := view.host.Playback()
-	ui.Column(c).Padding(0, 48, 28, 48).Gap(10).Children(func() {
-		view.scrubber(c.Key("stage-scrub"), &view.npScrub, white.Alpha(0.18), white.Alpha(0.9), 14, accent.Mix(white, 0.35))
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Gap(12).AlignItems(ui.Center).Children(func() {
-				if bmp := bitmap(art); bmp != nil {
-					cov := ui.Box(c.Key(tr.ID)).Size(44, 44)
-					in := artIn(cov, bmp)
-					cov.Children(func() { artImage(c, bmp, 8, in) })
-				}
-				ui.Column(c).Shrink(1).MinWidth(0).Gap(2).Children(func() {
-					ui.Text(c, tr.Name).FontSize(14).FontWeight(700).SingleLine()
-					view.artistLinks(c, tr, white.Alpha(0.55), white).FontSize(12).SingleLine()
+	position := playbackPosition(pl)
+	ui.Column().Style(style.Padding(0, 48, 28, 48), style.Gap(10)).Children(func() {
+		view.scrubber(&view.npScrub, white.Alpha(.18), white.Alpha(.9), 14, accent().Mix(white, .35))
+		ui.Row().Style(style.Gap(14), style.Align(style.Center)).Children(func() {
+			ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Gap(12), style.Align(style.Center)).Children(func() {
+				bmp := func() *ui.Bitmap { return bitmap(art()) }
+				fade := artwork.CoverFade(bmp)
+				ui.Show(func() bool { return bmp() != nil }, func() {
+					ui.Box().Key(tr.ID).Style(style.Width(44), style.Height(44)).Children(func() {
+						artwork.CoverImage(bmp, 8, fade)
+					})
 				})
-				view.likeButton(c.Key("like"), tr, 17, white.Alpha(0.6))
-				view.songMenu(c.Key("more"), tr, 17, white.Alpha(0.6)).Margin(0, 0, 0, -10)
+				ui.Column().Style(style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+					ui.Text(tr.Name).Style(style.FontSize(14), style.FontWeight(700), style.SingleLine(true))
+					view.artistLinks(tr, white.Alpha(.55), white).Style(style.FontSize(12), style.SingleLine(true))
+				})
+				view.likeButton(tr, 17, white.Alpha(.6))
+				view.songMenu(tr, 17, white.Alpha(.6)).Style(style.Margin(0, 0, 0, -10))
 			})
-			view.transport(c, white, white.Alpha(0.45), white, 22)
-			ui.Row(c).Grow(1).Basis(0).MinWidth(0).Justify(ui.End).Children(func() {
-				ui.Text(c, clock(pl.Position())+" / "+clock(pl.Duration())).FontSize(11.5).FontFeatures("tnum").TextColor(white.Alpha(0.5))
+			view.transport(white, white.Alpha(.45), white, 22)
+			ui.Row().Style(style.Grow(1), style.Basis(0), style.MinWidth(0), style.Justify(style.End)).Children(func() {
+				ui.Text(func() string { return clock(position.Get()) + " / " + clock(pl.Duration()) }).
+					Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(white.Alpha(.5)))
 			})
 		})
 	})
 }
 
-func (view *Home) paneTab(c *ui.Context, i int, label string) {
-	b := ui.ButtonBase(c.Key(i)).Padding(6, 14).Radius(999).FocusRing(false).Label(label)
-	bg, fg := ui.Transparent, white.Alpha(0.55)
-	if view.npPane == i {
-		bg, fg = white.Alpha(0.14), white
-	} else if b.Hovered() {
-		bg = white.Alpha(0.06)
+func (view *Home) lyricsPane(tr *pluginapi.Track, height func() float32) {
+	pl := view.host.Playback()
+	type lyricsKey struct {
+		first  *lyrics.Line
+		count  int
+		loaded bool
 	}
-	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
-	b.Children(func() {
-		if i != paneComments {
-			ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(fg)
+	ui.DynamicOn(func() lyricsKey {
+		lines, loaded := pl.Lyrics()
+		key := lyricsKey{count: len(lines), loaded: loaded}
+		if len(lines) > 0 {
+			key.first = &lines[0]
+		}
+		return key
+	}, func(key lyricsKey) {
+		lines, loaded := pl.Lyrics()
+		comment, dim := view.quietView(tr, lines, loaded)
+		defer view.quietCard(comment, dim, func() float32 { return height() * .18 })
+
+		if key.count == 0 {
+			col := quietUnder(ui.Column().Style(style.Grow(1)), dim)
+			if key.loaded {
+				col.Style(style.Align(style.Center), style.Justify(style.Center))
+			}
+			col.Children(func() {
+				if !key.loaded {
+					lyricsSkeleton(npShimmer())
+				} else {
+					ui.Text("纯音乐，请欣赏").Style(style.FontSize(24), style.FontWeight(700), style.TextColor(white.Alpha(.4)))
+				}
+			})
 			return
 		}
-		n, text := view.commentCount(), ""
-		if n > 0 {
-			text = " " + count(n)
-		}
-		ui.Text(c, "评论").FontSize(13).FontWeight(600).TextColor(fg)
-		rollCount(c, &view.tabCount, n, text, fg)
+		scrollState := ui.NewScrollState()
+		scroll := quietUnder(ui.ScrollView().Key("lyrics").Style(style.Grow(1)).TrackScroll(scrollState), dim)
+		scroll.Style(style.Dynamic(func() style.Attr { return style.Padding(0, 8, height()*.5, 0) }))
+		view.timedLines(scroll, scrollState, lines, linesStyle{size: 30, weight: 800, lineHeight: 1.25})
 	})
-	if b.Clicked() {
-		view.choosePane(i)
-	}
 }
 
-func (view *Home) lyricsPane(c *ui.Context, tr *pluginapi.Track, h float32) {
-	pl := view.host.Playback()
-	lines, loaded := pl.Lyrics()
-	if len(lines) == 0 {
-		col := ui.Column(c).Grow(1)
-		if loaded {
-			col.Center()
-		}
-		dim, _ := view.quietShown(c, col, tr, lines, loaded)
-		quietUnder(col, dim)
-		col.Children(func() {
-			if !loaded {
-				lyricsSkeleton(c, npShimmer(c))
-				return
-			}
-			ui.Text(c, "纯音乐，请欣赏").FontSize(24).FontWeight(700).TextColor(white.Alpha(0.4))
-		})
-		view.quietCard(c, dim, h*0.18)
-		return
-	}
-	pos := pl.Position()
-	cur := lyrics.Index(lines, pos)
-	// Redraw as the next line begins.
-	if pl.Playing() && cur+1 < len(lines) {
-		c.After(lines[cur+1].At - pos + 20*time.Millisecond)
-	}
-	if view.lyricTrack != tr.ID {
-		view.lyricTrack, view.lyricAt = tr.ID, -2
-		view.lyricScroll, view.lyricGlide = ui.ScrollState{}, lyricGlide{}
-	}
-	lag := view.lyricGlide.step(c, &view.lyricScroll)
-
-	scroll := ui.Scroll(c.Key("lyrics")).Grow(1).TrackScroll(&view.lyricScroll).Padding(0, 8, h*0.5, 0)
-	dim, quiet := view.quietShown(c, scroll, tr, lines, loaded)
-	if dim > 0.98 {
-		// Under the hot comment, gone, not drawn faint.
-		scroll.Invisible()
-	}
-	defer view.quietCard(c, dim, h*0.18)
-	view.timedLines(c, scroll, lines, pos, cur, lag, linesStyle{size: 30, weight: 800, lineHeight: 1.25, quiet: quiet}, nil)
-}
-
-// linesStyle is how timedLines sets its lines: the size, weight and
-// leading of their type; quiet nearly hides them, under a hot comment.
 type linesStyle struct {
 	size       float32
 	weight     int
 	lineHeight float32
-	quiet      bool
 }
 
-// timedLines fills scroll with lines that follow the track playing at
-// pos: the line at cur lit, and brought to a third of the way down once
-// it changes, but none with cur -1 before the first; a click on one seeks
-// to it. The lines are held back by lag, how far the glide to the line
-// lit has still to go (lyricGlide). foot, if set, follows the lines.
-func (view *Home) timedLines(c *ui.Context, scroll ui.Element, lines []lyrics.Line, pos time.Duration, cur int, lag float32, st linesStyle, foot func()) {
+// timedLines keeps each lyric row mounted. Playback advances the active
+// row and the highlighted words independently of the scroll layout.
+func (view *Home) timedLines(scroll ui.Element, state *ui.ScrollState, lines []lyrics.Line, st linesStyle) {
+	c := ui.Current()
 	pl := view.host.Playback()
-	var active ui.Element
+	position := ui.NewSignal(pl.Position())
+	active := ui.NewSignal(lyrics.Index(lines, position.Get()))
+	var stop func()
+	var update func()
+	update = func() {
+		if stop != nil {
+			stop()
+			stop = nil
+		}
+		pos := pl.Position()
+		index := lyrics.Index(lines, pos)
+		position.Set(pos)
+		active.Set(index)
+		if !pl.Playing() {
+			return
+		}
+		delay := time.Duration(0)
+		if index+1 < len(lines) {
+			delay = max(time.Millisecond, lines[index+1].At-pos+20*time.Millisecond)
+		}
+		if index >= 0 {
+			words := lines[index].Words
+			if len(words) != 0 && pos < words[len(words)-1].End {
+				delay = min(delay, 40*time.Millisecond)
+				if delay == 0 {
+					delay = 40 * time.Millisecond
+				}
+			}
+		}
+		if delay > 0 {
+			stop = c.After(delay, update)
+		}
+	}
+	pluginapi.WatchPlaybackPosition(pl, update)
+	ui.OnCleanup(func() {
+		if stop != nil {
+			stop()
+		}
+	})
+	update()
+
+	rows := make([]ui.Element, len(lines))
 	scroll.Children(func() {
-		ui.Column(c).Gap(6).Translate(0, -lag).Children(func() {
-			for i, l := range lines {
-				line := ui.ButtonBase(c.Key(i)).Column().AlignItems(ui.Start).Padding(10, 12).Radius(12).Gap(6).FocusRing(false).Label(l.Text)
-				on := i == cur
-				alpha := float32(0.28)
-				if on {
-					alpha = 1
-				} else if line.Hovered() {
-					alpha = 0.55
-				}
-				if st.quiet {
-					alpha *= quietFaded
-				}
-				if line.Hovered() {
-					line.Background(white.Alpha(0.06))
-				}
-				scale := float32(0.94)
-				if on {
-					scale = 1
-				}
-				line.TransformOrigin(0, 0.5).AnimatePose(ui.Pose{Scale: scale}, ui.Animation{Spring: ui.SpringOptions{Duration: 600 * time.Millisecond, Bounce: 0.1}})
+		ui.Column().Style(style.Gap(6)).Children(func() {
+			for i, lyric := range lines {
+				on := func() bool { return active.Get() == i }
+				line := ui.ButtonBase().Key(i).Style(
+					style.Direction(style.Vertical), style.Align(style.Start), style.Padding(10, 12), style.Radius(12), style.Gap(6),
+					style.Hover(style.Background(white.Alpha(.06))), style.Origin(0, .5),
+				).FocusRing(false).Label(lyric.Text)
+				rows[i] = line
+				hover := ui.NewSignal(false)
+				line.OnHover(hover.Set)
+				scale := ui.AnimateTo(func() float32 {
+					if on() {
+						return 1
+					}
+					return .94
+				}, ui.Animation{Spring: ui.SpringOptions{Duration: 600 * time.Millisecond, Bounce: .1}})
+				opacity := ui.AnimateTo(func() float32 {
+					switch {
+					case on():
+						return 1
+					case hover.Get():
+						return .55
+					default:
+						return .28
+					}
+				}, ui.Animation{Duration: 380 * time.Millisecond})
+				line.Style(style.Scale(scale.Get))
 				line.Children(func() {
-					// The line fades as a pose, in frames that only paint, rather
-					// than building the view at the display's rate as it does.
-					text := ui.Column(c).AlignItems(ui.Start).Gap(6)
-					text.AnimatePose(ui.Pose{Fade: 1 - alpha}, ui.Animation{Duration: 380 * time.Millisecond})
-					text.Children(func() {
-						if on && len(l.Words) > 0 {
-							// The line sung lights up word by word as it is sung.
-							ui.RichText(c.Key("words")).FontSize(st.size).FontWeight(st.weight).LineHeight(st.lineHeight).LetterSpacing(-0.4).Children(func() {
-								for wi, wd := range l.Words {
-									lit := clamp01(float32((pos - wd.Start).Seconds() / max(0.05, (wd.End-wd.Start).Seconds())))
-									ui.Text(c.Key(wi), wd.Text).TextColor(white.Alpha(0.38 + 0.62*lit))
+					ui.Column().Style(style.Align(style.Start), style.Gap(6), style.Opacity(opacity.Get)).Children(func() {
+						font := style.Of(style.FontSize(st.size), style.FontWeight(style.Weight(st.weight)), style.LineHeight(st.lineHeight), style.LetterSpacing(-.4))
+						ui.Show(func() bool { return len(lyric.Words) != 0 && on() }, func() {
+							ui.RichText(func() {
+								for wi, word := range lyric.Words {
+									ui.Text(word.Text).Key(wi).Style(style.TextColor(func() style.Color {
+										elapsed := (position.Get() - word.Start).Seconds()
+										fraction := clamp01(float32(elapsed / max(.05, (word.End-word.Start).Seconds())))
+										return white.Alpha(.38 + .62*fraction)
+									}))
 								}
-							})
-							if pl.Playing() {
-								// Words brighten smoothly enough at 25 frames a second.
-								c.After(40 * time.Millisecond)
-							}
-						} else {
-							ui.Text(c, l.Text).FontSize(st.size).FontWeight(st.weight).LineHeight(st.lineHeight).LetterSpacing(-0.4).TextColor(white)
-						}
-						if l.Translation != "" {
-							ui.Text(c, l.Translation).FontSize(17).FontWeight(600).TextColor(white.Alpha(0.7))
+							}).Style(font)
+						}, func() {
+							ui.Text(lyric.Text).Style(font, style.TextColor(white))
+						})
+						if lyric.Translation != "" {
+							ui.Text(lyric.Translation).Style(style.FontSize(17), style.FontWeight(600), style.TextColor(white.Alpha(.7)))
 						}
 					})
 				})
-				if line.Clicked() {
-					pl.Seek(l.At)
-				}
-				if on {
-					active = line
-				}
+				line.OnClick(func() { pl.Seek(lyric.At) })
 			}
 		})
-		if foot != nil {
-			foot()
+	})
+	glide := ui.Animation{Spring: ui.SpringOptions{Duration: 600 * time.Millisecond}}
+	follow := func(index int) {
+		box := scroll.Bounds()
+		if box.H <= 0 {
+			return
+		}
+		target := float32(0)
+		if index >= 0 && index < len(rows) {
+			row := rows[index].LayoutBounds()
+			target = row.Y - box.Y + state.Y() - box.H*.3
+		}
+		state.ScrollTo(0, target, glide)
+	}
+	ui.Watch(active.Get, func(index, _ int) { follow(index) })
+	ui.Watch(func() bool { return scroll.Size().Get().Height > 0 }, func(laidOut, _ bool) {
+		if laidOut {
+			follow(active.Peek())
 		}
 	})
-	// Bring the line sung to a third of the way down, once it changed.
-	if cur != view.lyricAt {
-		box := scroll.Bounds()
-		target := float32(0)
-		if active.Valid() {
-			// Where the glide is going, without where it still is.
-			if lb := active.LayoutBounds(); lb.H > 0 && box.H > 0 {
-				target = lb.Y - box.Y + view.lyricScroll.Y - box.H*0.3
-			} else {
-				return // not laid out yet: the next frame scrolls
+}
+
+// queuePane virtualizes the play order and follows the active item.
+func (view *Home) queuePane() {
+	pl := view.host.Playback()
+	type entry struct {
+		index int
+		track pluginapi.Track
+	}
+	type key struct {
+		index int
+		owner string
+		id    int64
+		ref   string
+	}
+	at := ui.NewMemo(func() int {
+		order, i := pl.PlayOrder()
+		if i < 0 || i >= len(order) {
+			return -1
+		}
+		return i
+	})
+	current := ui.NewMemo(func() int {
+		if i := at.Get(); i >= 0 {
+			order, _ := pl.PlayOrder()
+			return order[i]
+		}
+		return -1
+	})
+	items := func() []entry {
+		order, _ := pl.PlayOrder()
+		tracks := pl.Queue()
+		out := make([]entry, 0, len(order))
+		for _, i := range order {
+			if i >= 0 && i < len(tracks) {
+				out = append(out, entry{i, tracks[i]})
 			}
 		}
-		view.lyricAt = cur
-		view.lyricGlide.to(c, &view.lyricScroll, min(max(0, target), view.lyricScroll.MaxY))
+		return out
 	}
-}
-
-// lyricGlide scrolls the lyrics to the line sung, as a critically damped
-// spring, as ScrollTo's would. ScrollTo moves the offset in every frame,
-// and MyGo builds the view again in the frame after each that moved it,
-// and its spring creeps over the last pixel for half a second: with a line
-// following another every second or two, most of a song. So the offset
-// goes to the line at once, in one frame, and the lines are held back by
-// what the glide has still to go, its lag, which settles to nothing within
-// half a pixel.
-type lyricGlide struct {
-	on bool
-	// The lag t after start: (a + b·t)·e^(−ωt), in DIPs.
-	a, b  float64
-	start time.Time
-	// The offset it goes to, set in the next frame (pending), with the lag
-	// that holds the lines back from it: the layout of the frame that
-	// chose it takes the offset too, the lines built without the lag.
-	target  float32
-	pending bool
-	set     float32 // the offset it set
-}
-
-// lyricOmega is the spring's ω: a line or two away, it comes within half a
-// pixel in about 800 ms.
-const lyricOmega = 10
-
-// at returns the lag at now, and how fast it changes, in DIPs a second.
-func (g *lyricGlide) at(now time.Time) (lag, v float64) {
-	if !g.on {
-		return 0, 0
-	}
-	t := now.Sub(g.start).Seconds()
-	e := math.Exp(-lyricOmega * t)
-	return (g.a + g.b*t) * e, (g.b - lyricOmega*(g.a+g.b*t)) * e
-}
-
-// to scrolls s to target from the next frame, gliding from where it
-// shows, at the speed it went if it was on its way.
-func (g *lyricGlide) to(c *ui.Context, s *ui.ScrollState, target float32) {
-	now := c.Now()
-	lag, v := g.at(now)
-	shown := float64(s.Y) + lag
-	g.target, g.pending = target, true
-	g.on = !c.Preferences().ReduceMotion
-	g.start, g.a = now, shown-float64(target)
-	g.b = v + lyricOmega*g.a
-	c.AnimationFrame()
-}
-
-// step returns the lag of the lines in this frame, and asks for the next
-// while there is one. The listener scrolling stops the glide where it
-// shows.
-func (g *lyricGlide) step(c *ui.Context, s *ui.ScrollState) float32 {
-	if g.pending {
-		s.Y, g.set, g.pending = g.target, g.target, false
-	}
-	if !g.on {
-		return 0
-	}
-	lag, v := g.at(c.Now())
-	if s.Y != g.set {
-		// The listener took over: the offset takes what showed.
-		s.Y, g.on = max(0, min(s.Y+float32(lag), s.MaxY)), false
-		return 0
-	}
-	if math.Abs(lag) < 0.5 && math.Abs(v) < 20 {
-		g.on = false
-		return 0
-	}
-	c.AnimationFrame()
-	return float32(lag)
-}
-
-// queuePane lists the whole queue in play order, the track playing marked
-// among the others: a click plays one there, and the list stays as it is.
-func (view *Home) queuePane(c *ui.Context) {
-	pl := view.host.Playback()
-	order, at := pl.PlayOrder()
-	// Opened, it shows the track playing at its top; after, it follows it
-	// as little as keeps it in view.
-	if at >= 0 && at != view.queueAt {
-		if view.queueAt < 0 {
-			view.queueList.ScrollTo(at, ui.Start)
-		} else {
-			view.queueList.ScrollIntoView(at)
-		}
-		view.queueAt = at
-	}
-	view.queueList.Key = func(row int) any { return order[row] }
-	ui.List(c.Key("queue"), &view.queueList, len(order), func(r int) {
-		i := order[r]
-		tr := &pl.Queue()[i]
-		playing := r == at
-		row := ui.ButtonBase(c.Key(i)).Height(58).PaddingX(10).Gap(14).Radius(12).AlignItems(ui.Center).FocusRing(false).Label(tr.Name).
-			ContextMenu(view.songItems(tr, 0))
-		switch {
-		case playing:
-			row.Background(white.Alpha(0.12))
-		case row.Hovered():
-			row.Background(white.Alpha(0.08))
-		}
+	l := ui.List(items, func(item entry) key {
+		return key{item.index, item.track.Source, item.track.ID, item.track.Ref}
+	}, func(item entry, _ ui.ListRow) {
+		tr := &item.track
+		playing := func() bool { return current.Get() == item.index }
+		hovered := ui.NewSignal(false)
+		row := ui.ButtonBase().Key(item.index).Style(
+			style.Height(58), style.Padding(0, 10), style.Gap(14), style.Radius(12), style.Align(style.Center),
+			style.Background(func() style.Color {
+				if playing() {
+					return white.Alpha(.12)
+				}
+				if hovered.Get() {
+					return white.Alpha(.08)
+				}
+				return style.Transparent
+			}),
+		).OnHover(hovered.Set).FocusRing(false).Label(tr.Name).ContextMenu(view.songItems(tr, 0))
 		if !tr.Playable() {
-			row.Opacity(0.4)
+			row.Style(style.Opacity(.4))
 		}
 		row.Children(func() {
-			view.cover(c, tr.Album.PicURL, 96, 42, 7)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-				ui.Text(c, tr.Name).FontSize(14).FontWeight(600).SingleLine()
-				view.artistLinks(c, tr, white.Alpha(0.55), white).FontSize(12.5).SingleLine()
+			view.cover(tr.Album.PicURL, 96, 42, 7)
+			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(3)).Children(func() {
+				ui.Text(tr.Name).Style(style.FontSize(14), style.FontWeight(600), style.SingleLine(true))
+				view.artistLinks(tr, white.Alpha(.55), white).Style(style.FontSize(12.5), style.SingleLine(true))
 			})
-			ui.Text(c, clock(tr.Length())).FontSize(12).FontFeatures("tnum").TextColor(white.Alpha(0.4))
+			ui.Text(clock(tr.Length())).Style(style.FontSize(12), style.FontFeatures("tnum"), style.TextColor(white.Alpha(.4)))
 		})
-		if row.Clicked() && tr.Playable() && !playing {
-			pl.Jump(i)
+		row.OnClick(func() {
+			if tr.Playable() && !playing() {
+				pl.Jump(item.index)
+			}
+		})
+	})
+	l.Key("queue").Style(style.Grow(1), style.Padding(8, 0, 40, 0), style.Gap(2))
+	if i := at.Get(); i >= 0 {
+		l.ScrollTo(i, style.Start)
+	}
+	ui.Watch(at.Get, func(i, _ int) {
+		if i >= 0 {
+			l.Reveal(i, 0, 58)
 		}
-	}).Grow(1).Padding(8, 0, 40, 0).Gap(2)
+	})
 }

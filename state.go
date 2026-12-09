@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/waygu-music-plugin/sdk/pluginapi"
 	backend "github.com/waygu-music-plugin/qqmusic/internal/client"
+	"github.com/waygu-music-plugin/sdk/pluginapi"
 )
 
 // State owns the part of the QQ Music session shared by the adapter and its
